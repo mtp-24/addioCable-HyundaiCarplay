@@ -218,6 +218,31 @@ mod tests {
     }
 
     #[test]
+    fn last_value_wins_and_extra_conf_overrides() {
+        // write_conf output, then the boot connect lines, then extra.conf appended last
+        let c = load("connect_after_bt=3\nconnect_early=30\n# --- iap2 extra.conf ---\nconnect_after_bt=1\nconnect_early=20,60\n").unwrap();
+        assert_eq!(c.connect_after_bt, Some(1));
+        assert_eq!(c.connect_early, vec![20, 60]);
+    }
+
+    #[test]
+    fn empty_connect_after_bt_means_off() {
+        assert_eq!(load("connect_after_bt=\n").unwrap().connect_after_bt, None);
+    }
+
+    #[test]
+    fn hud_tty_default_and_off() {
+        assert_eq!(load("").unwrap().hud_tty, "/dev/ttyS1");
+        assert_eq!(load("hud_tty=\n").unwrap().hud_tty, "", "an empty hud_tty turns the cluster output off");
+    }
+
+    #[test]
+    fn comments_blank_lines_and_spaces_are_ignored() {
+        let c = load("\n# connect_after_bt=9\n   connect_after_bt = 2  \n\n").unwrap();
+        assert_eq!(c.connect_after_bt, Some(2));
+    }
+
+    #[test]
     fn ev_settings_parse() {
         let c = load("").unwrap();
         assert!(c.ev && c.ev_soc.is_none() && c.ev_range.is_none() && c.ev_soc_file == "/rw_data/om/ev-soc");

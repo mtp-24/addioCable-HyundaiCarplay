@@ -1854,6 +1854,7 @@ EXPORT int32_t AudioConverterFillComplexBuffer(void *conv, InProc proc, void *us
 	if (c->pcm_len == have_before && c->pcm_len < (size_t)c->pkt_frames * bpf) {
 		/* nothing decoded for this packet: keep the timeline with one packet of silence */
 		frames = c->pkt_frames;
+		if (frames > cap) frames = cap;   /* never past the output buffer */
 		memset(out->b[0].data, 0, (size_t)frames * bpf);
 		wav_write(c, out->b[0].data, frames);
 		c->silent++;

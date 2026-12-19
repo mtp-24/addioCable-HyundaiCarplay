@@ -14,6 +14,8 @@ pub struct Rec {
     pub offset: u16,
     pub layer_specific: u16,
     pub data: Vec<u8>,
+    /// when the reader thread took it off the FIFO (queue-lag logging)
+    pub at: std::time::Instant,
 }
 
 pub fn spawn(path: &str, tx: UnboundedSender<Rec>) -> std::io::Result<()> {
@@ -39,7 +41,7 @@ pub fn spawn(path: &str, tx: UnboundedSender<Rec>) -> std::io::Result<()> {
                 }
                 let data = acc[8..8 + len].to_vec();
                 acc.drain(..8 + len);
-                let rec = Rec { event, channel: (ls & 0xff) as u8, offset, layer_specific: ls, data };
+                let rec = Rec { event, channel: (ls & 0xff) as u8, offset, layer_specific: ls, data, at: std::time::Instant::now() };
                 if tx.send(rec).is_err() {
                     return;
                 }
@@ -47,4 +49,63 @@ pub fn spawn(path: &str, tx: UnboundedSender<Rec>) -> std::io::Result<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    fn fifo(name: &str) -> String {
+        let p = std::env::temp_dir().join(format!("iap2bt-fifo-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        p.to_str().unwrap().to_string()
+    }
+
+    fn hdr(event: u16, len: u16, offset: u16, ls: u16) -> Vec<u8> {
+        [event, len, offset, ls].iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn records_split_and_batched_are_reassembled() {
+        let p = fifo("recs");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        super::spawn(&p, tx).unwrap();
+        let mut w = std::fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+        // record 1: data on channel 3, header and payload in separate writes, payload split too
+        let r1 = hdr(3, 5, 0, 0x0103);
+        w.write_all(&r1[..5]).unwrap();
+        w.write_all(&r1[5..]).unwrap();
+        w.write_all(b"he").unwrap();
+        w.write_all(b"llo").unwrap();
+        // records 2 and 3 in one write: the 0xF0 "channel opened" marker (no payload) and a TX-ready event
+        let mut both = hdr(0xF0, 0, 7, 0x0004);
+        both.extend(hdr(5, 0, 0, 0x0004));
+        w.write_all(&both).unwrap();
+        let a = rx.blocking_recv().unwrap();
+        assert_eq!((a.event, a.channel, a.layer_specific, a.data.as_slice()), (3, 3, 0x0103, &b"hello"[..]));
+        let b = rx.blocking_recv().unwrap();
+        assert_eq!((b.event, b.offset, b.channel, b.data.len()), (0xF0, 7, 4, 0));
+        let c = rx.blocking_recv().unwrap();
+        assert_eq!((c.event, c.channel), (5, 4));
+        // read timestamps are in order (queue-lag logging relies on them)
+        assert!(a.at <= b.at && b.at <= c.at);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_large_record_arrives_whole() {
+        let p = fifo("big");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        super::spawn(&p, tx).unwrap();
+        let mut w = std::fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let mut rec = hdr(3, payload.len() as u16, 0, 1);
+        rec.extend(&payload);
+        w.write_all(&rec).unwrap();
+        let r = rx.blocking_recv().unwrap();
+        assert_eq!(r.data, payload);
+        let _ = std::fs::remove_file(&p);
+    }
 }

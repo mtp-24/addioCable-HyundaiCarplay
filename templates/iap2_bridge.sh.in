@@ -69,7 +69,20 @@ popup(){ [ -f "$OM/om_popup.sh" ] || return 0
   case "$1 $2" in DONE*NOT*|DONE*DOWN*) t="Wireless CarPlay $MODE - check the log";; DONE*) t="Wireless CarPlay $MODE - done";; *) t="Wireless CarPlay $MODE - FAILED";; esac
   OM_POPUP_WAIT=10 sh "$OM/om_popup.sh" "$t" "$2 - Owner > Logs: iap2-bridge-$MODE.log" 12000 >/dev/null 2>&1; }
 finish(){ copy_usb; mark "$1" "$2"; echo "RESULT: $1 $2"; popup "$1" "$2"; [ "$1" = DONE ] && exit 0; exit 1; }
-sha(){ sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+sha(){
+  # files on the read-only /app partition cannot change during a run: hash each once (the 14 MB vbtd)
+  # callers use $(sha ...), a subshell, so the cache is a file in /tmp (tmpfs, cleared every boot)
+  case "$1" in /app/*)
+    grep -q " $1 " /proc/mounts 2>/dev/null && { sha256sum "$1" 2>/dev/null | awk '{print $1}'; return 0; }
+    k=/tmp/.iap2sha.$(printf '%s' "$1" | tr -c 'A-Za-z0-9' '_')
+    v=$(cat "$k" 2>/dev/null)
+    case "$v" in ????????????????????????????????????????????????????????????????) ;;
+      *) v=$(sha256sum "$1" 2>/dev/null | awk '{print $1}'); [ -n "$v" ] && echo "$v" > "$k" 2>/dev/null;;
+    esac
+    echo "$v"; return 0;;
+  esac
+  sha256sum "$1" 2>/dev/null | awk '{print $1}'
+}
 exec_label(){ chsmack "$1" 2>/dev/null | sed -n 's/.*execute="\([^"]*\)".*/\1/p'; }
 access_label(){ chsmack "$1" 2>/dev/null | sed -n 's/.*access="\([^"]*\)".*/\1/p'; }
 vbtd_pid(){ pidof vbtd vbtd-51 2>/dev/null | awk '{print $1}'; }
@@ -378,7 +391,7 @@ chan_mon(){
 # Background keeper (its own mode): every 5 s, if wlan0 is not an AP on air, evict + restart.
 # Three failed restarts in a row on 5 GHz -> back to the proven 2.4 GHz config.
 ap_keeper(){
-  LOG=$APLOG; n=0; fails=0; bt_restarts=0
+  LOG=$APLOG; n=0; fails=0; bt_restarts=0; bt_since=0
   L "keeper start: $(ap_brief) conf $(cat "$R/ap_conf" 2>/dev/null)"
   while :; do
     sleep 5
@@ -394,11 +407,17 @@ ap_keeper(){
         esac
       fi
     fi
-    if [ ! -f "$R/bootrun.pid" ] && [ -s "$R/pid" ] && [ -s "$CONF" ]; then
+    brp=$(cat "$R/bootrun.pid" 2>/dev/null)
+    if ! { [ -n "$brp" ] && kill -0 "$brp" 2>/dev/null; } && [ -s "$R/pid" ] && [ -s "$CONF" ]; then
       bp=$(cat "$R/pid" 2>/dev/null)
+      up=$(cut -d. -f1 /proc/uptime)
+      # a worker that has stayed up 10 minutes since the last restart clears the crash-loop count
+      if [ "$bt_restarts" -gt 0 ] && [ "$bt_restarts" -le 10 ] && [ $((up - bt_since)) -ge 600 ] && kill -0 "$bp" 2>/dev/null; then
+        L "iap2bt stable for 10 min - watchdog restart count cleared"; bt_restarts=0
+      fi
       if [ -n "$bp" ] && ! kill -0 "$bp" 2>/dev/null; then
         if [ "$bt_restarts" -lt 10 ]; then
-          bt_restarts=$((bt_restarts+1))
+          bt_restarts=$((bt_restarts+1)); bt_since=$up
           L "iap2bt (pid $bp) exited - watchdog restart #$bt_restarts"
           setsid "$B/iap2bt" run "$CONF" >> "$BLOG" 2>&1 < /dev/null &
           echo $! > "$R/pid"
@@ -427,12 +446,12 @@ capture_ap_recipe(){
       [ -f "$f" ] || continue
       [ "$(wc -c < "$f" 2>/dev/null)" -lt 65536 ] || continue
       grep -Iq . "$f" 2>/dev/null || continue
-      echo "----- $f -----"; cat "$f"
+      echo "----- $f -----"; sed -e 's/psk=.*/psk=<hidden>/' -e 's/passphrase=.*/passphrase=<hidden>/' "$f"
     done
     echo "--- Wi-Fi / AP / DHCP / ssh processes ---"
     for p in $(pidof wpa_supplicant hostapd supplicantmanager dropbear dropbearmulti udhcpd dnsmasq connmand 2>/dev/null); do
       echo "pid $p ($(cat /proc/$p/comm 2>/dev/null)): $(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)"
-      c=$(proc_conf "$p"); [ -n "$c" ] && [ -f "$c" ] && { echo "  ----- $c -----"; sed 's/^/  /' "$c"; }
+      c=$(proc_conf "$p"); [ -n "$c" ] && [ -f "$c" ] && { echo "  ----- $c -----"; sed -e 's/psk=.*/psk=<hidden>/' -e 's/passphrase=.*/passphrase=<hidden>/' -e 's/^/  /' "$c"; }
     done
     ps -ef 2>/dev/null | grep -iE 'wifi-up|owner|ap\.conf|wpa|hostap|udhcp|dnsmasq|iw |wl ' | grep -v grep
     echo "--- iw dev ---"; iw dev 2>&1
@@ -477,7 +496,7 @@ ap_creds(){
     AP_SSID=IONIQ5-OWNER
     case "$_vbt_name:$AP_SSID" in *[Ii]nster*:IONIQ*-CarPlay|*[Ii]nster*:Ioniq*-CarPlay) AP_SSID=Inster-CarPlay ;; esac
   fi
-  L "AP credentials: ssid='$AP_SSID' passphrase ${#AP_PSK} chars '$(echo "$AP_PSK" | cut -c1-2)...' from $AP_SRC"
+  L "AP credentials: ssid='$AP_SSID' passphrase ${#AP_PSK} chars from $AP_SRC"
 }
 
 # Hold wlan0 as the AP for the session; the phone gets ITS name + passphrase.
@@ -621,7 +640,13 @@ port_owner(){
 }
 
 stop_bridge(){
-  for p in $(cat "$R/pid" 2>/dev/null) $(pidof iap2bt 2>/dev/null); do kill "$p" 2>/dev/null; done
+  # no pid file = the keeper's watchdog leaves the worker alone (it restarts only a pid it knows)
+  wp=$(cat "$R/pid" 2>/dev/null); rm -f "$R/pid"
+  # pidof also matches `iap2bt dhcpd` (the AP's DHCP server): stop the worker only
+  for p in $wp $(pidof iap2bt 2>/dev/null); do
+    case "$(tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline")" in *" dhcpd"*) continue;; *"iap2bt run "*) ;; *) continue;; esac
+    kill "$p" 2>/dev/null
+  done
 }
 
 # ---- wireless media audio: libcpaac.so in AppProjection ----
@@ -939,7 +964,7 @@ start_iap2bt(){
 BOOTC=$OM/iap2/boot.conf; BOOTAP=$OM/iap2/boot-ap.conf; TRIAL=$OM/iap2/boot.trial; BOOTLOG=$OM/iap2-bridge-boot.log
 EXTRA_MARK="# --- iap2 extra.conf (runtime, not cached in boot.conf) ---"
 boot_cache_save(){
-  if awk '/^# --- iap2 extra\.conf/ || /^# Copy as iap2_extra\.conf on the stick/{exit} {print}' "$CONF" > "$BOOTC.tmp" 2>/dev/null; then
+  if awk '/^# --- iap2 extra\.conf/ || /^# Copy as iap2_extra\.conf on the stick/{exit} /^connect_early=/ || /^connect_after_bt=/ {next} {print}' "$CONF" > "$BOOTC.tmp" 2>/dev/null; then
     mv -f "$BOOTC.tmp" "$BOOTC"
   else
     rm -f "$BOOTC.tmp"
@@ -1115,6 +1140,14 @@ append_extra_boot(){
 # Cosmetic UI bind-mount (RAM-only, reversible): switch the stock Phone Projection popup strings
 # from wired-only to the OEM "via an approved USB cable or wirelessly" translations (all 26 languages).
 POPUP_XML=/app/share/SystemPopup/popup/noti_popup.xml
+# opt-out for both HMI rewrites below: $OM/iap2/noui (persistent; the only one `boot` can see, since no
+# USB is mounted that early) or iap2_noui on a stick (only when `boot` sees a mounted stick; `on` never binds them)
+ui_off_reason(){
+  [ -f "$OM/iap2/noui" ] && { echo "$OM/iap2/noui"; return 0; }
+  for m in $(usb_mounts); do [ -f "$m/iap2_noui" ] && { echo "$m/iap2_noui"; return 0; }; done
+  return 1
+}
+ui_off(){ ui_off_reason >/dev/null; }
 popup_bind(){
   [ -f "$POPUP_XML" ] || return 0
   grep -q " $POPUP_XML " /proc/mounts 2>/dev/null && return 0
@@ -1222,7 +1255,7 @@ boot)   # start at boot, early part - see "start at boot" above. Must stay quick
     if [ -z "$why" ] && [ "$(sha "$src")" = "$CPAAC_SHA" ]; then
       audio_bind "$src" && { : > "$R/cpaac.off"; chmod 644 "$R/cpaac.off"; L "wired boot: shim bound over the framework, log-only"; }
     else L "wired boot: shim not bound ($why)"; fi
-    sync 2>/dev/null; exit 0
+    (sync 2>/dev/null &) ; exit 0
   fi
   [ -f "$OM/iap2/autostart" ] || [ -f "$OM/iap2/once" ] || { L "start at boot is off - nothing to do"; exit 0; }
   n=$(cat "$TRIAL" 2>/dev/null); case "$n" in ''|*[!0-9]*) n=0;; esac
@@ -1237,22 +1270,22 @@ boot)   # start at boot, early part - see "start at boot" above. Must stay quick
   if [ -n "$why" ]; then L "media audio fix: off ($why)"
   elif [ "$(sha "$src")" != "$CPAAC_SHA" ]; then L "media audio fix: $src missing or not this build's - skipped"
   else audio_bind "$src"; fi
-  popup_bind
-  bt_ui_bind
+  if ui_off; then L "HMI binds (popup text, phone-list CarPlay button): off ($(ui_off_reason))"
+  else popup_bind; bt_ui_bind; fi
   patch_vbtd || L "vbtd patch step failed - bootrun tries again"
   setsid sh "$0" bootrun < /dev/null > /dev/null 2>&1 &
   echo $! > "$R/bootrun.pid"   # on/off stop it first: a Start pressed while it runs must not race it
   L "early part done, bootrun started (pid $!)"
-  sync 2>/dev/null; exit 0
+  (sync 2>/dev/null &) ; exit 0   # a flush can stall at boot; the unit must not hold up the launcher
   ;;
 bootrun)   # start at boot, the rest - in the background, while the unit keeps booting
-  BOOT_CONNECT="connect_after_bt=3
+  BOOT_CONNECT="connect_after_bt=1
 connect_early=30"
   UP=1; LOG=$BOOTLOG; : > "$BLOG"; : > "$APLOG"
   L "bootrun: waiting for vbtd and the session bus"
   i=0; while [ $i -lt 240 ] && { [ -z "$(vbtd_pid)" ] || [ ! -s /tmp/session_appmgr.env ]; }; do sleep 0.25; i=$((i+1)); done
   L "vbtd pid $(vbtd_pid || true), session bus $([ -s /tmp/session_appmgr.env ] && echo ready || echo 'NOT ready')"
-  cp "$(dirname "$0")/iap2bt" "$B/iap2bt" && chmod 755 "$B/iap2bt"; chsmack -a '_' "$B/iap2bt" 2>/dev/null
+  cmp -s "$(dirname "$0")/iap2bt" "$B/iap2bt" || { if cp "$(dirname "$0")/iap2bt" "$B/iap2bt.new" && chmod 755 "$B/iap2bt.new"; then chsmack -a '_' "$B/iap2bt.new" 2>/dev/null; mv -f "$B/iap2bt.new" "$B/iap2bt"; else rm -f "$B/iap2bt.new"; L "worker copy FAILED - keeping the old one"; fi; }
   # vbtd must run the patched image BEFORE iap2bt listens - a restart later would drop the listen
   if vbtd_patched; then L "vbtd runs the patched image from its first start"
   else L "vbtd is not on the patched image - patching + restarting it (the phone, if connected, reconnects)"
@@ -1295,7 +1328,7 @@ connect_early=30"
     L "came up: start at boot OK (trial reset)"
     hudshim_up
     lane_send
-    ap_on_air && { sed '/^connect_early=/d; /^connect_after_bt=/d' "$CONF" > "$CONF.save" && mv "$CONF.save" "$CONF"; boot_cache_save; }
+    ap_on_air && boot_cache_save   # the cache drops the boot-only connect lines; the live config keeps them (restarts need them)
   else
     L "did NOT fully come up (boot $(cat "$TRIAL" 2>/dev/null) without; after 2 the next boot starts stock)"
   fi
@@ -1325,22 +1358,23 @@ on)
   L "==== iAP2 BT bridge: ON   uid=$(id -u)  build $VBTD_PATCHED_SHA ===="
   smack_state
   # a clean, stock starting point
-  stop_bridge; for p in $(cat "$R/bootrun.pid" "$R/dhcpd.pid" "$R/apkeeper.pid" "$R/dltkeeper.pid" "$R/sniff.pid" "$R/chanmon.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done; unbind_vbtd
+  for p in $(cat "$R/bootrun.pid" "$R/apkeeper.pid" 2>/dev/null) $(pgrep -f 'iap2_bridge.sh apkeeper' 2>/dev/null); do [ "$p" = "$$" ] || kill "$p" 2>/dev/null; done; rm -f "$R/bootrun.pid"
+  stop_bridge; for p in $(cat "$R/dhcpd.pid" "$R/dltkeeper.pid" "$R/sniff.pid" "$R/chanmon.pid" 2>/dev/null); do kill "$p" 2>/dev/null; done; unbind_vbtd
   # om_carplay's `off` restarts AppProjection (the receiver), so only run it if its binds are live
   if [ -x "$OM/om_carplay.sh" ] && grep -qE ' /app/bin/(iAP2Service-2.0|BluetoothHMI|AppProjection) ' /proc/mounts; then
     sh "$OM/om_carplay.sh" off >/dev/null 2>&1; L "om_carplay binds were live - reverted"
   fi
   if grep -q 'Owner Tools: enable native wireless Apple CarPlay' /app/data/vbt/bt_cal.conf 2>/dev/null; then
-    mount -o remount,rw / 2>/dev/null; rm -f /app/data/vbt/bt_cal.conf && L "removed our old bt_cal.conf (dead key)"
+    mount -o remount,rw / 2>/dev/null; rm -f /app/data/vbt/bt_cal.conf && L "removed our old bt_cal.conf (dead key)"; mount -o remount,ro / 2>/dev/null
   fi
   # the daemon: the installed copy next to this script (menu), else the one on the stick
   src=""; [ -f "$(dirname "$0")/iap2bt" ] && [ "$(dirname "$0")" != "$B" ] && src="$(dirname "$0")/iap2bt"
   [ -n "$src" ] || for m in $(usb_mounts); do [ -f "$m/iap2bt" ] && src="$m/iap2bt" && break; done
   if [ -z "$src" ]; then L "iap2bt not found next to the script or on the USB stick - ABORT"; finish FAILED "iap2bt not found"; fi
-  cp "$src" "$B/iap2bt" && chmod 755 "$B/iap2bt"; chsmack -a '_' "$B/iap2bt" 2>/dev/null
+  if cp "$src" "$B/iap2bt.new" && chmod 755 "$B/iap2bt.new"; then chsmack -a '_' "$B/iap2bt.new" 2>/dev/null; mv -f "$B/iap2bt.new" "$B/iap2bt"; else rm -f "$B/iap2bt.new"; L "worker copy FAILED - keeping the old one"; fi
   L "iap2bt copied from $src (sha $(sha "$B/iap2bt" | cut -c1-16))"
   make_fifo
-  audio_up   # first: it restarts AppProjection (the receiver), before anything waits on port 7000
+  audio_up && AUDIO_OK=1 || AUDIO_OK=0   # first: it restarts AppProjection (the receiver), before anything waits on port 7000
   hudshim_up
   patch_vbtd || { L "vbtd patch step failed - nothing else started"; finish FAILED "vbtd patch step failed - see iap2-bridge-on.log"; }
   restart_vbtd; smack_state
@@ -1353,7 +1387,7 @@ on)
   PORTS=7000
   write_conf
   # a good start is what the next boot starts from (start at boot) - before extras
-  ap_on_air && boot_cache_save
+  ap_on_air && [ "${AUDIO_OK:-1}" = 1 ] && boot_cache_save   # a run whose shim was reverted does not re-arm start at boot
   # extra bridge settings (persistent or stick, e.g. link_max_packet=4096, hud_tty=/dev/ttyS1)
   append_extra_boot on
   L "bridge config: ssid='$AP_SSID' channel=$CH airplay_ports=$PORTS"
@@ -1408,6 +1442,7 @@ status)
 off)
   : > "$LOG"
   L "==== iAP2 BT bridge: OFF ===="
+  for p in $(cat "$R/bootrun.pid" "$R/apkeeper.pid" 2>/dev/null) $(pgrep -f 'iap2_bridge.sh apkeeper' 2>/dev/null); do [ "$p" = "$$" ] || kill "$p" 2>/dev/null; done; rm -f "$R/bootrun.pid"
   stop_bridge; L "iap2bt stopped"
   unbind_vbtd; restart_vbtd
   audio_down
@@ -1421,6 +1456,7 @@ uninstall)
   NOREBOOT=0; [ "${2:-}" = "--no-reboot" ] && NOREBOOT=1
   LOG=/tmp/iap2-bridge-uninstall.log; : > "$LOG"
   L "==== addioCable: UNINSTALL ===="
+  for p in $(cat "$R/bootrun.pid" "$R/apkeeper.pid" 2>/dev/null) $(pgrep -f 'iap2_bridge.sh apkeeper' 2>/dev/null); do [ "$p" = "$$" ] || kill "$p" 2>/dev/null; done; rm -f "$R/bootrun.pid"
   stop_bridge
   unbind_vbtd
   ap_down
@@ -1444,6 +1480,7 @@ uninstall)
   rm -f "$OM/ev-soc" "$OM/vbt-capture.log" "$OM/cpaac-live.log" "$OM/iap2bt.log" "$OM"/iap2-*.log
   rmdir "$OM" 2>/dev/null || true
   sync 2>/dev/null || true
+  [ "$NOREBOOT" -eq 1 ] && { mount -o remount,ro / 2>/dev/null || true; }
   echo "RESULT: DONE addioCable uninstalled (log: $LOG)"
   if [ "$NOREBOOT" -eq 0 ]; then
     echo "Rebooting head unit to stock..."

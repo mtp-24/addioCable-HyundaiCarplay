@@ -18,6 +18,9 @@ pub enum Up {
     Start,
     Data(Vec<u8>),
     End,
+    /// End raised by the worker itself for CarPlay session `n` (AppProjection vanished); ignored if
+    /// a newer session started meanwhile. Never produced by the reader.
+    EndOf(u64),
 }
 
 pub fn spawn_reader(path: &str, tx: UnboundedSender<Up>) -> std::io::Result<()> {
@@ -109,6 +112,21 @@ mod tests {
         assert_eq!(&buf, &[0, 0, 0, 5, b'h', b'e', b'l', b'l', b'o']);
         let _ = std::fs::remove_file(&up);
         let _ = std::fs::remove_file(&down);
+    }
+
+    #[test]
+    fn several_records_in_one_write_and_empty_data() {
+        let up = fifo("batch");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        spawn_reader(&up, tx).unwrap();
+        let mut w = std::fs::OpenOptions::new().read(true).write(true).open(&up).unwrap();
+        // End, Start, Data("xy") in a single write (a new session right after the old one ended)
+        w.write_all(&[3, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 2, b'x', b'y']).unwrap();
+        let got: Vec<_> = (0..3).map(|_| rx.blocking_recv().unwrap()).collect();
+        assert!(matches!(got[0], Up::End));
+        assert!(matches!(got[1], Up::Start));
+        assert!(matches!(&got[2], Up::Data(d) if d == b"xy"));
+        let _ = std::fs::remove_file(&up);
     }
 
     #[test]
