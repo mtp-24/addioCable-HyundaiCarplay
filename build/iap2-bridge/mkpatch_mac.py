@@ -9,6 +9,7 @@ Patches (vbtd-51 .text has VA == file offset, checked below):
     0x490ec1  cave.s, linked at that address
     0x7864e0  BrcmSpp_uipc_cback: `push r15; push r14; push r13` -> `jmp cave; nop`
     0x7824ee  BrcmSppRxOpenEvt: `call UIPC_Open_Client` -> `call open_kick`
+  260319 (e3347501…): same code layout and addresses as 260128
   260820 (36276845…):
     0x490f20  VBTSppReceivedDataCfm -> `ret`, cave at 0x490f21
     0x786540  BrcmSpp_uipc_cback -> `jmp cave; nop`
@@ -61,6 +62,30 @@ PROFILES = {
         "hook": 0x7864E0,
         "hook_orig": bytes.fromhex("415741564155"),
         "rdcfm_orig0": 0x41,  # push r13 (first byte of the stub's prologue)
+        "open_call": 0x7824EE,
+        "syms": {
+            "UIPC_OPEN": 0x922880,
+            "UIPC_READ": 0x923020,
+            "UIPC_IOCTL": 0x9231B0,
+            "SPP_SEND": 0x786D50,
+            "CON_OF_UIPC": 0x77E520,
+            "PTHREAD_CREATE": 0x324CB0,
+            "USLEEP": 0x3259D0,
+            "RESUME": 0x7864E6,
+        },
+    },
+    # 260319 (Kia Sportage NQ5 AU): a rebuild with the 260128 layout; every address below was
+    # checked against its symbols, and the patched result is what ran on that car
+    "e3347501b573d90e533ee915268d9cbe0a00931d8063d082e427c2af3061a387": {
+        "build": "260319",
+        "text_va": 0x325F40,
+        "text_off": 0x325F40,
+        "rdcfm": 0x490EC0,
+        "cave": 0x490EC1,
+        "cave_room": 853 - 1,
+        "hook": 0x7864E0,
+        "hook_orig": bytes.fromhex("415741564155"),
+        "rdcfm_orig0": 0x41,
         "open_call": 0x7824EE,
         "syms": {
             "UIPC_OPEN": 0x922880,

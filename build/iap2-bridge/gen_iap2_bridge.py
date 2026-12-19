@@ -18,12 +18,18 @@ def main():
         "PATCH_260820_INC",
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "vbtd_patch_260820.inc"),
     )
+    patch_260319_inc = os.environ.get(
+        "PATCH_260319_INC",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "vbtd_patch_260319.inc"),
+    )
     with open(tpl, "r", encoding="utf-8") as f:
         s = f.read()
     with open(patch_inc, "r", encoding="utf-8") as f:
         p = f.read().rstrip("\n")
     with open(patch_260820_inc, "r", encoding="utf-8") as f:
         p260820 = f.read().rstrip("\n")
+    with open(patch_260319_inc, "r", encoding="utf-8") as f:
+        p260319 = f.read().rstrip("\n")
     with open(cpaac_inc, "r", encoding="utf-8") as f:
         c = f.read().rstrip("\n")
     if hudshim_inc:
@@ -41,6 +47,7 @@ def main():
 
     sub("@@PATCH_INC@@", p, "patch blobs (260128)")
     sub("@@PATCH_260820_INC@@", p260820, "patch blobs (260820)")
+    sub("@@PATCH_260319_INC@@", p260319, "patch blobs (260319)")
     sub("@@CPAAC_INC@@", c, "cpaac inc")
     sub("@@HUDSHIM_INC@@", h, "hudshim inc")
     sub("SSID=Ioniq5-CarPlay; PSK=change-me-carplay", f"SSID={ssid}; PSK={psk}", "top SSID/PSK")

@@ -21,6 +21,7 @@ sha=$(shasum -a 256 "$STOCK" | cut -d' ' -f1)
 mkdir -p "$B" "$D/out"
 PATCH_260128_INC="$D/vbtd_patch.inc"
 PATCH_260820_INC="$D/vbtd_patch_260820.inc"
+PATCH_260319_INC="$D/vbtd_patch_260319.inc"
 case "$sha" in
   55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0)
     python3 -I "$D/mkpatch_mac.py" "$STOCK" "$D/out/vbtd-51.patched" "$D/out/vbtd_patch.inc" | tail -1
@@ -30,8 +31,12 @@ case "$sha" in
     python3 -I "$D/mkpatch_mac.py" "$STOCK" "$D/out/vbtd-51.patched" "$D/out/vbtd_patch_260820.inc" VBTD_260820 | tail -1
     PATCH_260820_INC="$D/out/vbtd_patch_260820.inc"
     ;;
+  e3347501b573d90e533ee915268d9cbe0a00931d8063d082e427c2af3061a387)
+    python3 -I "$D/mkpatch_mac.py" "$STOCK" "$D/out/vbtd-51.patched" "$D/out/vbtd_patch_260319.inc" VBTD_260319 | tail -1
+    PATCH_260319_INC="$D/out/vbtd_patch_260319.inc"
+    ;;
   *)
-    echo "stock vbtd sha mismatch: $sha (expected 260128 55e21d07... or 260820 36276845...)"
+    echo "stock vbtd sha mismatch: $sha (expected 260128 55e21d07..., 260820 36276845... or 260319 e3347501...)"
     exit 1
     ;;
 esac
@@ -78,7 +83,7 @@ EOF
   rm -f "$B/libhudshim.so"
 fi
 # 4. script
-PATCH_260820_INC="$PATCH_260820_INC" python3 -I "$D/gen_iap2_bridge.py" "$TPL" "$PATCH_260128_INC" "$D/out/cpaac.inc" "$B/iap2_bridge.sh" "$SSID" "$PSK" "$D/out/hudshim.inc"
+PATCH_260820_INC="$PATCH_260820_INC" PATCH_260319_INC="$PATCH_260319_INC" python3 -I "$D/gen_iap2_bridge.py" "$TPL" "$PATCH_260128_INC" "$D/out/cpaac.inc" "$B/iap2_bridge.sh" "$SSID" "$PSK" "$D/out/hudshim.inc"
 chmod 755 "$B/iap2_bridge.sh" "$B/iap2bt"
 [ -s "$B/libhudshim.so" ] && chmod 755 "$B/libhudshim.so"
 
@@ -86,7 +91,7 @@ chmod 755 "$B/iap2_bridge.sh" "$B/iap2bt"
 bash -n "$B/iap2_bridge.sh" || { echo "generated script fails bash -n"; exit 1; }
 file "$B/iap2bt" | grep -q "ELF 64-bit LSB" || { echo "iap2bt is not an x86-64 ELF"; exit 1; }
 psha=$(shasum -a 256 "$D/out/vbtd-51.patched" | cut -c1-16)
-grep -qE "VBTD(_260820)?_PATCHED_SHA=$psha" "$B/iap2_bridge.sh" || { echo "script does not embed our patched vbtd sha"; exit 1; }
+grep -qE "VBTD(_260820|_260319)?_PATCHED_SHA=$psha" "$B/iap2_bridge.sh" || { echo "script does not embed our patched vbtd sha"; exit 1; }
 grep -qE "ssid=\"$SSID\"|SSID=$SSID" "$B/iap2_bridge.sh" || { echo "ssid not embedded"; exit 1; }
 
 cat > "$B/DEPLOY.md" <<EOF
