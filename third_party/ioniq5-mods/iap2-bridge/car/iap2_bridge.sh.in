@@ -324,7 +324,7 @@ ap_creds(){
   fi
   [ -n "$AP_PSK" ] || { AP_PSK=ChangeMe-OwnerPSK; AP_SRC="GUESS (owner default) - put psk=... in iap2_ap.txt on the stick if wrong"; }
   [ -n "$AP_SSID" ] || AP_SSID=IONIQ5-OWNER
-  L "AP credentials: ssid='$AP_SSID' passphrase ${#AP_PSK} chars '$(echo "$AP_PSK" | cut -c1-2)...' from $AP_SRC"
+  L "AP credentials: ssid='$AP_SSID' passphrase ${#AP_PSK} chars from $AP_SRC"
 }
 
 # Hold wlan0 as the AP for the session; the phone gets ITS name + passphrase.

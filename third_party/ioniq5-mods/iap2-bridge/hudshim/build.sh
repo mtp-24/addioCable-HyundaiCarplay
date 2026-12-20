@@ -1,4 +1,11 @@
 #!/bin/bash
+# OBSOLETE - do not use. This legacy builder renders hud_shim.sh / hud_shim_off.sh, which load the
+# shim by `systemctl restart` of the micom D-Bus service; that restart cascades to the services that
+# depend on micom (cluster, CAN, power). libhudshim.so is now built by
+# build/iap2-bridge/build_hudshim_zig.sh and loaded at boot by om-hudshim-early.service (deploy /
+# hudshim-on markers in usb-control/payload.sh), with nothing restarted at run time.
+echo "hudshim/build.sh is obsolete (micom restart cascades): use build/iap2-bridge/build_hudshim_zig.sh + make_bundle.sh" >&2
+exit 1
 # Build libhudshim.so for the head unit (see hudshim.c), LINKED against the unit's own glibc 2.25 like
 # libcpaac.so, and render the Run-from-USB scripts hud_shim.sh / hud_shim_off.sh with it embedded.
 # Its dependency on the genuine libdlt is an ABSOLUTE path to a copy (a stub with that SONAME).

@@ -19,6 +19,96 @@ PATH=/usr/sbin:/sbin:/usr/bin:/bin:$PATH; export PATH
 USB=${1:-}
 [ -n "$USB" ] && [ -d "$USB" ] || exit 1
 
+# ---- Wi-Fi secret redaction (same block in usb-control/payload.sh and scripts/flight_collect.sh) ----
+# Two passes over every line, in awk (busybox: no perl):
+#  1. by value: every real passphrase found on the unit (redact_secrets) is replaced as a fixed
+#     string wherever it appears (index/substr - safe for any character)
+#  2. by key, case-insensitive, anywhere on the line (xtrace "+ ", timestamps, "; " lists, "#psk=",
+#     Rust Debug `passphrase: "x"`, JSON "passphrase":"x", `PSK = x`, XML <psk>x</psk>, wpa_cli
+#     `psk "x"`, `wpa_passphrase SSID pass`): keys psk / pass / password / passphrase, alone or
+#     after a `name_` prefix (ap_psk, wpa_psk, wifi_password, sae_password, OWNER_PASS ...)
+#     -> value <hidden>. compass=, WPA-PSK and "passphrase 24 chars" are left alone.
+# The real secrets, one per line (>= 8 chars, quotes stripped, $references skipped) -> stdout.
+redact_secrets() {
+	{
+		for _f in /rw_data/om/iap2/*.conf /rw_data/om/iap2/b/*.conf /run/iap2bt/*.conf /run/iap2bt/*wpa_ap.conf \
+		          /etc/wpa_supplicant/*.conf /rw_data/om/iap2/iap2_ap.txt "${usb_root:-${USB:-/nonexistent}}/iap2_ap.txt" /media/usb*/iap2_ap.txt /media/usb/*/iap2_ap.txt; do
+			[ -f "$_f" ] || continue
+			sed -n -e 's/^[[:space:]]*passphrase[[:space:]]*=//p' -e 's/^[[:space:]]*psk[[:space:]]*=//p' \
+			       -e 's/^[[:space:]]*wpa_psk[[:space:]]*=//p' -e 's/^[[:space:]]*wpa_passphrase[[:space:]]*=//p' \
+			       -e 's/^[[:space:]]*sae_password[[:space:]]*=//p' "$_f" 2>/dev/null
+		done
+		for _f in /rw_data/om/iap2/iap2_bridge.sh /etc/owner/*; do
+			[ -f "$_f" ] || continue
+			sed -n -e 's/^SSID=[^;]*; PSK=\(.*\)$/\1/p' -e 's/.*[{;][[:space:]]*AP_PSK=\([^;]*\);.*/\1/p' \
+			       -e 's/^[[:space:]]*\(export[[:space:]]*\)\{0,1\}[A-Za-z_]*PSK[A-Za-z_]*=\(.*\)$/\2/p' \
+			       -e 's/^[[:space:]]*\(export[[:space:]]*\)\{0,1\}[A-Za-z_]*PASS[A-Za-z_]*=\(.*\)$/\2/p' "$_f" 2>/dev/null
+		done
+	} | tr -d '\r' | awk '{
+		v = $0; sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
+		q = substr(v, 1, 1)
+		if (q == "\"" || q == "\047") { e = index(substr(v, 2), q); v = (e ? substr(v, 2, e - 1) : substr(v, 2)) }
+		else sub(/[ \t]+#.*$/, "", v)          # a comment needs blank space before the #
+		if (length(v) >= 8 && substr(v, 1, 1) != "$" && !seen[v]++) print v
+	}'
+}
+# stdin -> stdout; REDACT_SECRETS = file from redact_secrets (optional)
+redact() {
+	awk -v SF="${REDACT_SECRETS:-}" '
+	function red(R, P,   o, lo, st, ln, m) {
+		o = ""; lo = ""
+		while (match(LC, R)) {
+			st = RSTART; ln = RLENGTH; m = substr(LC, st, ln); match(m, P)
+			o = o substr(L, 1, st - 1 + RLENGTH) "<hidden>"; lo = lo substr(LC, 1, st - 1 + RLENGTH) "<hidden>"
+			L = substr(L, st + ln); LC = substr(LC, st + ln)
+		}
+		L = o L; LC = lo LC
+	}
+	BEGIN {
+		n = 0
+		if (SF != "") while ((getline s < SF) > 0) if (s != "") sec[++n] = s
+		B = "(^|[^a-z0-9_])"
+		K = "([a-z0-9_]*_)?(psk|pass(word|phrase)?)"
+		Q = "(\"[^\"]*\"|\047[^\047]*\047)"
+		S = "\"?[ \t]*[=:][ \t]*"
+		V = "(" Q "|[^ \t;}\"\047,)<]+)"
+		W = B "wpa_passphrase[ \t]+(" Q "|[^ \t]+)[ \t]+"
+	}
+	{
+		L = $0
+		for (i = 1; i <= n; i++) {
+			s = sec[i]; o = ""
+			while ((j = index(L, s)) > 0) { o = o substr(L, 1, j - 1) "<hidden>"; L = substr(L, j + length(s)) }
+			L = o L
+		}
+		LC = tolower(L)
+		red(W "[^ \t]+", W)                    # wpa_passphrase <ssid> <passphrase>
+		red(B K S V, B K S)                    # key=value, key: value, "key":"value"
+		red(B K "[ \t]+" Q, B K "[ \t]+")      # wpa_cli: psk "value"
+		red("<" K ">[^<]+", "<" K ">")         # <psk>value</psk>
+		print L
+	}'
+}
+# rewrite every text file under $1 (a file or a directory) through redact. Known binaries are
+# skipped; other files with a NUL byte in the first 4 KB are skipped too, except text logs/configs
+# (*.log *.txt *.out *.conf), which are redacted with the NULs stripped. A file that cannot be
+# rewritten is deleted.
+redact_tree() {
+	_sf=/tmp/.redact-secrets.$$
+	( umask 077; redact_secrets > "$_sf" ) 2>/dev/null
+	find "$1" -type f 2>/dev/null | while IFS= read -r _f; do
+		case "$_f" in *.pcap|*.so|*.so.*|*.bin|*.gz|*.tgz|*.tar|*.red) continue ;; esac
+		_a=$(head -c 4096 "$_f" 2>/dev/null | wc -c); _b=$(head -c 4096 "$_f" 2>/dev/null | tr -d '\000' | wc -c)
+		if [ "$_a" != "$_b" ]; then
+			case "$_f" in *.log|*.txt|*.out|*.conf) ;; *) continue ;; esac
+		fi
+		if tr -d '\000' < "$_f" 2>/dev/null | REDACT_SECRETS=$_sf redact > "$_f.red" 2>/dev/null; then
+			if cmp -s "$_f" "$_f.red"; then rm -f "$_f.red"; else mv -f "$_f.red" "$_f" 2>/dev/null || rm -f "$_f" "$_f.red"; fi
+		else rm -f "$_f" "$_f.red"; fi
+	done
+	rm -f "$_sf"
+}
+# ---- end of redaction block ----
 OM=/rw_data/om
 R=/run/iap2bt
 W=/tmp/flight_watch
@@ -69,7 +159,7 @@ done
 		[ -f "$cf" ] || continue
 		case "$cf" in *wpa5.conf*|*AP.txt*) continue ;; esac
 		echo "--- $cf ---"
-		cat "$cf" 2>/dev/null
+		redact < "$cf" 2>/dev/null
 	done
 } > "$OUT/om/config-inventory.txt" 2>&1
 
@@ -356,5 +446,7 @@ dmesg > "$OUT/dmesg-full.txt" 2>/dev/null || true
 	ls -la "$OM/history" 2>/dev/null | sed 's/^/  /' || echo "  (none yet)"
 } > "$USB/FLIGHT-SUMMARY.txt" 2>&1
 
+redact_tree "$OUT"
+redact_tree "$USB/FLIGHT-SUMMARY.txt"
 sync 2>/dev/null || true
 echo "$OUT"

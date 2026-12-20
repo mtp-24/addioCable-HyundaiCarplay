@@ -1,11 +1,14 @@
 [Unit]
 Description=owner-menu: cluster TBT filter (libhudshim) before micommanager starts
 # Ordering only (no Requires= on micom): if this unit is skipped or fails, micommanager starts stock.
+# systemd 225: the '|' (triggering) conditions are OR'ed (autostart or a one-shot `once` boot),
+# the plain ones are AND'ed with them.
 DefaultDependencies=no
 RequiresMountsFor=/rw_data
 After=rw_data.mount
 Before=dbus-com.lge.car.micom.service
-ConditionPathExists=/rw_data/om/iap2/autostart
+ConditionPathExists=|/rw_data/om/iap2/autostart
+ConditionPathExists=|/rw_data/om/iap2/once
 ConditionPathExists=!/rw_data/om/iap2/nohudshim
 ConditionPathExists=!/rw_data/om/iap2/wiredboot
 ConditionPathExists=/rw_data/om/mm/libhudshim.so

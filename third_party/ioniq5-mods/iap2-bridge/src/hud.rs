@@ -369,6 +369,13 @@ pub struct Hud {
     tz_min: i32,
     last_rx: Option<Instant>,
     arrived_at: Option<Instant>,
+    /// the arrival was shown and its hold ran out: further state-2 updates of the same route are
+    /// ignored (no second arrival flicker) until state 0 or another guiding state (a new route)
+    arrival_done: bool,
+    /// no 0x5201 for STALE: the cluster is blanked but the route kept; the next 0x5201 resumes it
+    stale: bool,
+    /// the idle batch was dropped (queue full): Some(blank the lanes too), retried every tick
+    blank_pending: Option<bool>,
     sent: Frames,
     active: bool,
     last_refresh: Instant,
@@ -418,6 +425,9 @@ impl Hud {
             tz_min: 0,
             last_rx: None,
             arrived_at: None,
+            arrival_done: false,
+            stale: false,
+            blank_pending: None,
             sent: Frames::default(),
             active: false,
             last_refresh: Instant::now(),
@@ -456,7 +466,7 @@ impl Hud {
                         self.route.maneuvers.pop_last();
                     }
                 }
-                if !self.route.current.first().is_some_and(|&c| i >= c && i <= c.saturating_add(2)) {
+                if self.stale || !self.route.current.first().is_some_and(|&c| i >= c && i <= c.saturating_add(2)) {
                     return;
                 }
             }
@@ -478,7 +488,7 @@ impl Hud {
                         self.route.lanes.pop_last();
                     }
                 }
-                if !self.route.lanes_shown || self.route.lane_index != Some(i) {
+                if self.stale || !self.route.lanes_shown || self.route.lane_index != Some(i) {
                     return;
                 }
             }
@@ -495,6 +505,15 @@ impl Hud {
     }
 
     fn guidance(&mut self, m: RouteGuidanceUpdate) {
+        if self.arrival_done {
+            match m.state {
+                // the same, finished route: nothing to show again
+                Some(2) | None => return,
+                // ended (0) or guiding again - a new route
+                _ => self.arrival_done = false,
+            }
+        }
+        self.stale = false;
         let r = &mut self.route;
         if m.state == Some(0) {
             *r = Route::default();
@@ -537,12 +556,20 @@ impl Hud {
     /// CAN frames once a second, and end a route the phone stopped talking about.
     pub fn tick(&mut self) {
         if !self.active {
+            if let Some(lanes) = self.blank_pending {
+                self.send_idle(lanes);
+            }
             return;
         }
         if self.last_rx.is_some_and(|t| t.elapsed() > STALE) {
-            self.end("no guidance from the phone for 30 s");
+            // blank, but keep the maneuvers and lane sets: the phone sends them once per route, so
+            // a route that resumes after a gap (tunnel, phone busy) would otherwise stay blank
+            self.stale = true;
+            self.arrived_at = None;
+            self.blank("no guidance from the phone for 30 s - route kept");
         } else if self.arrived_at.is_some_and(|t| t.elapsed() > ARRIVED_HOLD) {
             self.end("arrived");
+            self.arrival_done = true;
         } else if self.last_refresh.elapsed() >= REFRESH {
             self.render(Refresh::All);
         } else if self.last_fast.elapsed() >= REFRESH_FAST {
@@ -554,13 +581,34 @@ impl Hud {
     pub fn end(&mut self, why: &str) {
         self.route = Route::default();
         self.arrived_at = None;
+        self.arrival_done = false;
+        self.stale = false;
+        self.blank(why);
+    }
+
+    /// The cluster/HUD back to no guidance and the shim's flag gone; the route stays as it is.
+    fn blank(&mut self, why: &str) {
         if !self.active {
             return;
         }
         self.active = false;
         log!("hud: guidance ended ({why}) - cluster/HUD back to no guidance");
         self.disown();
-        let out: Vec<Out> = match self.profile {
+        let lanes = self.sent.lanes.is_some();
+        self.sent = Frames::default();
+        self.send_idle(lanes);
+    }
+
+    /// The idle batch; a full queue keeps it pending for tick() to retry, so the cluster cannot
+    /// keep showing the last guidance frame.
+    fn send_idle(&mut self, lanes: bool) {
+        let out = self.idle_frames(lanes);
+        self.blank_pending = (!self.send(out)).then_some(lanes);
+    }
+
+    /// The built-in nav's "no guidance" frames (`lanes`: blank the lane display too).
+    fn idle_frames(&self, lanes: bool) -> Vec<Out> {
+        match self.profile {
             Profile::Gen3 => {
                 let mut v: Vec<Out> = [
                     (0x4CC, [0x03, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0]),
@@ -576,7 +624,7 @@ impl Hud {
                 v.push(tp(0x6E7, &BLANK_STREET));
                 v.push(tp(0x6E7, &BLANK_LIST));
                 v.push(tp(0x6E7, &BLANK_DEST));
-                if self.sent.lanes.is_some() {
+                if lanes {
                     let mut z = vec![0u8; 81];
                     z[0] = BLANK_LANES[0];
                     v.push(tp(0x680, &z));
@@ -599,9 +647,7 @@ impl Hud {
                 v.push(tp(0x49B, &BLANK_DEST));
                 v
             }
-        };
-        self.sent = Frames::default();
-        self.send(out);
+        }
     }
 
     /// What the cluster/HUD should show now; None while there is nothing to guide.
@@ -663,7 +709,7 @@ impl Hud {
                         Some(v) => (0x01, ((v % 1000) / 100) as u8, le(v / 1000)),
                     }
                 };
-                let next = |k: u16| cur.and_then(|c| r.maneuvers.get(&(c + k)));
+                let next = |k: u16| cur.and_then(|c| c.checked_add(k)).and_then(|i| r.maneuvers.get(&i));
                 let next_gap = |k: u16| (!arrived).then(|| next(k)).flatten().map(|n| n.distance_between.unwrap_or(0));
                 let (u1, t1, w1) = list_entry(Some(dist));
                 let (u2, t2, w2) = list_entry(next_gap(1));
@@ -723,6 +769,9 @@ impl Hud {
     }
 
     fn render(&mut self, refresh: Refresh) {
+        if self.stale {
+            return;
+        }
         let Some(f) = self.frames() else {
             if self.active && self.route.state == Some(0) {
                 self.end("the phone ended guidance");
@@ -764,6 +813,7 @@ impl Hud {
         if !self.active {
             log!("hud: guidance started - CarPlay directions on the cluster/HUD ({})", self.profile.name());
             self.active = true;
+            self.blank_pending = None;
         }
         self.touch_own();
         let id_tag = match self.profile { Profile::Gen3 => "4CC", Profile::Classic2D => "115" };
@@ -775,15 +825,15 @@ impl Hud {
             log!("hud: -> {note} ({} m)", self.route.dist_to_maneuver.unwrap_or(0));
             self.last_note = note;
         }
-        self.sent = f;
         if refresh == Refresh::All {
             self.last_refresh = Instant::now();
         }
         if refresh != Refresh::No {
             self.last_fast = Instant::now();
         }
-        if !out.is_empty() {
-            self.send(out);
+        // a dropped batch keeps the old `sent`: what it would have changed goes out again next time
+        if out.is_empty() || self.send(out) {
+            self.sent = f;
         }
     }
 
@@ -822,19 +872,22 @@ impl Hud {
         }
     }
 
-    fn send(&mut self, frames: Vec<Out>) {
-        let Some(tx) = &self.out else { return };
+    /// false when the batch was dropped (queue full); no UART at all counts as sent
+    fn send(&mut self, frames: Vec<Out>) -> bool {
+        let Some(tx) = &self.out else { return true };
         match tx.try_send(frames) {
-            Ok(()) => {}
+            Ok(()) => true,
             Err(mpsc::TrySendError::Full(_)) => {
                 self.out_drops = self.out_drops.saturating_add(1);
                 if self.out_drops == 1 || self.out_drops % 100 == 0 {
                     log!("hud: UART queue full, dropped {} refresh batch(es)", self.out_drops);
                 }
+                false
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 log!("hud: UART writer disconnected");
                 self.out = None;
+                true
             }
         }
     }
@@ -1429,5 +1482,143 @@ mod tests {
         assert_eq!(f.can[0], (0x4CC, [0x60, 0x00, 0x00, 0xFF, 0x9B, 0x03, 0xF0, 0x00]));
         assert_eq!(f.can[1], (0x63E, [0x00, 0xFF, 0x9B, 0x03, 0xFF, 0xFF, 0xFF, 0xFF]));
         assert_eq!(f.can[4], (0x641, [0xFF, 0xFF, 0xFF, 0xF0, 0x0F, 0xFF, 0xFF, 0xFF]));
+    }
+
+    fn ago(d: Duration) -> Option<Instant> {
+        Some(Instant::now().checked_sub(d).expect("monotonic clock far enough from zero"))
+    }
+
+    fn state_update(state: u8) -> Vec<u8> {
+        let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+        u.state = Some(state);
+        u.encode()
+    }
+
+    #[test]
+    fn stale_guidance_blanks_but_keeps_the_route_and_resumes() {
+        let mut h = hud();
+        for (_, f) in demo_route().into_iter().take(5) {
+            h.on_frame(&f);
+        }
+        assert!(h.active);
+        let before = h.frames().unwrap();
+        h.last_rx = ago(STALE + Duration::from_secs(1));
+        h.tick();
+        assert!(!h.active, "30 s without 0x5201: cluster blanked");
+        assert_eq!(h.route.maneuvers.len(), 3, "maneuvers kept");
+        assert_eq!(h.route.lanes.len(), 1, "lane sets kept");
+        // a maneuver or lane set alone does not wake it (no 0x5201 yet: it would go stale at once)
+        h.on_frame(&demo_route()[1].1);
+        h.on_frame(&demo_route()[3].1);
+        assert!(!h.active);
+        h.tick();
+        assert!(!h.active);
+        // the phone talks again: the kept maneuvers render without being re-sent
+        h.on_frame(&demo_route()[4].1);
+        assert!(h.active && !h.stale, "resumed");
+        assert_eq!(h.frames().unwrap(), before);
+        // the route ends: now everything goes
+        h.on_frame(&state_update(0));
+        assert!(!h.active && h.route.maneuvers.is_empty() && h.route.lanes.is_empty());
+    }
+
+    #[test]
+    fn session_end_clears_a_stale_route() {
+        let mut h = hud();
+        for (_, f) in demo_route().into_iter().take(5) {
+            h.on_frame(&f);
+        }
+        h.last_rx = ago(STALE + Duration::from_secs(1));
+        h.tick();
+        assert!(h.stale && !h.route.maneuvers.is_empty());
+        h.end("session ended");
+        assert!(!h.stale && h.route.maneuvers.is_empty() && h.route.lanes.is_empty());
+    }
+
+    #[test]
+    fn after_the_arrival_hold_more_arrival_updates_do_not_flicker() {
+        let mut h = hud();
+        for (_, f) in demo_route().into_iter().take(5) {
+            h.on_frame(&f);
+        }
+        h.on_frame(&state_update(2));
+        assert!(h.active && h.arrived_at.is_some());
+        h.arrived_at = ago(ARRIVED_HOLD + Duration::from_secs(1));
+        h.tick();
+        assert!(!h.active && h.arrival_done, "arrival shown, then ended");
+        h.on_frame(&state_update(2));
+        assert!(!h.active && h.arrived_at.is_none(), "the same arrival again is ignored");
+        h.on_frame(&state_update(0));
+        assert!(!h.arrival_done, "state 0 ends the finished route");
+        // a new route after the arrival
+        h.arrival_done = true;
+        for (_, f) in demo_route().into_iter().take(5) {
+            h.on_frame(&f);
+        }
+        assert!(h.active && !h.arrival_done, "a guiding state starts the next route");
+    }
+
+    #[test]
+    fn a_dropped_batch_sends_its_text_again() {
+        let mut h = hud();
+        // a rendezvous channel with nobody receiving: every try_send is Full
+        let (full_tx, _full_rx) = mpsc::sync_channel::<Vec<Out>>(0);
+        h.out = Some(full_tx);
+        for (_, f) in demo_route().into_iter().take(5) {
+            h.on_frame(&f);
+        }
+        assert!(h.out_drops > 0);
+        assert_eq!(h.sent, Frames::default(), "nothing recorded as sent");
+        let (tx, rx) = mpsc::sync_channel::<Vec<Out>>(HUD_QUEUE_CAP);
+        h.out = Some(tx);
+        h.render(Refresh::No);
+        let dest = wire_tp(0x6E7, &text_destination("HUD demo"));
+        let batch = rx.try_recv().expect("a batch");
+        assert!(batch.iter().any(|o| matches!(o, Out::Tp(0x6E7, w) if *w == dest)), "destination re-sent");
+        assert!(h.sent.dest.is_some());
+        h.render(Refresh::No);
+        assert!(rx.try_recv().is_err(), "queued once: not again");
+    }
+
+    #[test]
+    fn the_last_maneuver_index_does_not_overflow() {
+        let mut h = hud();
+        let mut m = RouteGuidanceManeuverUpdate::decode(&demo_route()[0].1).unwrap();
+        m.index = Some(u16::MAX);
+        h.on_frame(&m.encode());
+        let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+        u.current_maneuver_list = Some(u16::MAX.to_be_bytes().to_vec());
+        h.on_frame(&u.encode());
+        let f = h.frames().unwrap();
+        assert_eq!(f.list, Some(text_list(&[0x43], "Testvej")), "no next maneuvers past u16::MAX");
+    }
+
+    #[test]
+    fn a_dropped_idle_batch_is_retried_until_queued() {
+        let mut h = hud();
+        let (tx, rx) = mpsc::sync_channel::<Vec<Out>>(HUD_QUEUE_CAP);
+        h.out = Some(tx);
+        for (_, f) in demo_route().into_iter().take(5) {
+            h.on_frame(&f);
+        }
+        assert!(h.active);
+        while rx.try_recv().is_ok() {}
+        // the queue is full when the guidance ends
+        let (full_tx, _full_rx) = mpsc::sync_channel::<Vec<Out>>(0);
+        h.out = Some(full_tx);
+        h.end("test");
+        assert!(!h.active && h.blank_pending.is_some(), "idle batch dropped: pending");
+        h.tick();
+        assert!(h.blank_pending.is_some(), "still full: still pending");
+        // the writer drains again: the next tick gets the idle frames out
+        let (tx, rx) = mpsc::sync_channel::<Vec<Out>>(HUD_QUEUE_CAP);
+        h.out = Some(tx);
+        h.tick();
+        assert!(h.blank_pending.is_none());
+        let batch = rx.try_recv().expect("idle batch");
+        let idle = wire_can(0x4CC, &[0x08, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(batch.iter().any(|o| matches!(o, Out::Can(w) if *w == idle)), "no-guidance frame sent");
+        h.tick();
+        assert!(rx.try_recv().is_err(), "sent once");
     }
 }

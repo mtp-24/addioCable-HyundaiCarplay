@@ -36,6 +36,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -545,6 +546,8 @@ EXPORT int32_t AirPlayCopyHomeKitPairingIdentity(char **out_id, uint8_t *out_pk)
 			for (int i = 0; i < 32; i++) snprintf(g_pk_hex + 2 * i, 3, "%02x", pk_src[i]);
 			char buf[256];
 			int n = snprintf(buf, sizeof buf, "pk=%s\npi=%s\n", g_pk_hex, id_src ? id_src : "");
+			if (n < 0) n = 0;
+			if ((size_t)n >= sizeof buf) n = (int)sizeof buf - 1;
 			int fd = open(PK_FILE ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 			if (fd >= 0) {
 				(void)!write(fd, buf, (size_t)n);
@@ -629,12 +632,33 @@ typedef int32_t (*SessCtlFn)(void *session, uint32_t flags, const void *cmd, con
 typedef void (*SessFinFn)(void *session);
 typedef int32_t (*SendIapFn)(void *session, const void *data, void *completion, void *ctx);
 
-static pthread_mutex_t g_tun_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_sess_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static pthread_once_t g_tun_once = PTHREAD_ONCE_INIT;
 static int g_tun_up = -1;
 static void *g_session;
 static unsigned long g_tun_in, g_tun_out, g_tun_fail;
+
+/* g_session is not retained: the SDK calls AirPlayReceiverSessionPlatformFinalize from the session's
+ * own CF finalizer, so a CFRetain racing it would revive a dying object. Instead the bridge->phone
+ * thread marks the session it sends on as busy (taken under g_sess_mu, sent without it) and the
+ * finalize hook waits for that send to finish before the session is torn down. */
+static pthread_mutex_t g_busy_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_busy_cv = PTHREAD_COND_INITIALIZER;
+static void *g_busy_session;
+static pthread_t g_busy_thread;
+
+/* The us -> bridge FIFO is written by one thread only (tun_writer): the AirPlay/RTSP threads queue
+ * whole records and never block; a record is either written whole or (bridge gone) stays queued. */
+#define TUNQ_RECS 64
+#define TUNQ_BYTES (1u << 20)
+struct tunrec { struct tunrec *next; size_t len; unsigned char b[]; };
+static pthread_mutex_t g_tunq_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_tunq_cv = PTHREAD_COND_INITIALIZER;
+static struct tunrec *g_tunq_head, *g_tunq_tail;
+static unsigned g_tunq_n;
+static size_t g_tunq_bytes;
+static unsigned long g_tunq_dropped;
+static double g_tunq_drop_log_ms;
 
 static const void *cfkey(const char *s)
 {
@@ -681,13 +705,23 @@ static void *tun_down_thread(void *arg)
 		}
 		void *d = mk(NULL, buf, n);
 		int32_t st = -1;
-		int had_session = 0;
+		void *s = NULL;
 		pthread_mutex_lock(&g_sess_mu);
-		if (g_session) {
-			had_session = 1;
-			st = d ? send(g_session, d, NULL, NULL) : -1;
+		if ((s = g_session) != NULL) {
+			pthread_mutex_lock(&g_busy_mu);
+			g_busy_session = s;
+			g_busy_thread = pthread_self();
+			pthread_mutex_unlock(&g_busy_mu);
 		}
 		pthread_mutex_unlock(&g_sess_mu);
+		int had_session = s != NULL;
+		if (s) {
+			st = d ? send(s, d, NULL, NULL) : -1;
+			pthread_mutex_lock(&g_busy_mu);
+			g_busy_session = NULL;
+			pthread_cond_broadcast(&g_busy_cv);
+			pthread_mutex_unlock(&g_busy_mu);
+		}
 		if (d) rel(d);
 		if (!had_session) {
 			L("tunnel: %u bytes from the bridge with no session - dropped", n);
@@ -700,49 +734,154 @@ static void *tun_down_thread(void *arg)
 	}
 }
 
+/* rate-limited count of records the queue had no room for */
+static void tunq_drop_log(uint8_t kind, uint32_t n, const char *why)
+{
+	pthread_mutex_lock(&g_tunq_mu);
+	unsigned long dropped = ++g_tunq_dropped;
+	double now = mono_ms();
+	int say = dropped <= 3 || now - g_tunq_drop_log_ms >= 5000.0;
+	if (say) g_tunq_drop_log_ms = now;
+	unsigned qn = g_tunq_n;
+	size_t qb = g_tunq_bytes;
+	pthread_mutex_unlock(&g_tunq_mu);
+	if (say)
+		L("tunnel: %s - record of %u bytes (kind %u) dropped (%lu dropped so far, queue %u records / %zu bytes)",
+		  why, n, kind, dropped, qn, qb);
+}
+
+/* The only writer of g_tun_up (O_RDWR|O_NONBLOCK, so writes never get EPIPE): takes whole records
+ * off the queue and writes each one completely. While the bridge does not read, the record (also a
+ * half-written one) is kept and retried - never abandoned mid-way, so the reader never sees a torn
+ * record from us. Waits are charged by elapsed time, for the log only. */
+static void *tun_writer(void *arg)
+{
+	int fd = (int)(intptr_t)arg;
+	for (;;) {
+		pthread_mutex_lock(&g_tunq_mu);
+		while (!g_tunq_head) pthread_cond_wait(&g_tunq_cv, &g_tunq_mu);
+		struct tunrec *r = g_tunq_head;
+		pthread_mutex_unlock(&g_tunq_mu);
+
+		size_t off = 0;
+		double t0 = 0.0, next_log = 0.0;
+		int said = 0;
+		while (off < r->len) {
+			ssize_t w = write(fd, r->b + off, r->len - off);
+			if (w > 0) { off += (size_t)w; continue; }
+			if (w < 0 && errno == EINTR) continue;
+			double now = mono_ms();
+			if (t0 == 0.0) t0 = now, next_log = now + 2000.0;
+			if (now >= next_log) {
+				L("tunnel: bridge not reading for %.0f s - record of %zu bytes (kind %u) held at %zu (errno %d)",
+				  (now - t0) / 1000.0, r->len - 5, r->b[0], off, w < 0 ? errno : 0);
+				next_log = now + 30000.0;
+				said = 1;
+			}
+			if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+				sleep(1);
+				continue;
+			}
+			struct pollfd pf = {fd, POLLOUT, 0};
+			if (poll(&pf, 1, 1000) < 0 && errno != EINTR) sleep(1);
+		}
+		if (said)
+			L("tunnel: bridge reading again after %.1f s", (mono_ms() - t0) / 1000.0);
+
+		pthread_mutex_lock(&g_tunq_mu);
+		g_tunq_head = r->next;
+		if (!g_tunq_head) g_tunq_tail = NULL;
+		g_tunq_n--;
+		g_tunq_bytes -= r->len;
+		pthread_mutex_unlock(&g_tunq_mu);
+		free(r);
+	}
+	return NULL;
+}
+
 static void tun_open(void)
 {
 	int up = open(TUN_UP, O_RDWR | O_NONBLOCK | O_CLOEXEC), down = up >= 0 ? open(TUN_DOWN, O_RDWR | O_CLOEXEC) : -1;
-	pthread_t t;
+	pthread_t t, tw;
 	if (up < 0 || down < 0) {
 		if (up >= 0) close(up);
 		L("tunnel: no FIFOs at %s - iAP2 inside the session off", TUN_UP);
 		return;
 	}
-	if (pthread_create(&t, NULL, tun_down_thread, (void *)(intptr_t)down) != 0) {
+	if (pthread_create(&tw, NULL, tun_writer, (void *)(intptr_t)up) != 0) {
 		close(up), close(down);
-		L("tunnel: thread failed - off");
+		L("tunnel: writer thread failed - off");
+		return;
+	}
+	pthread_detach(tw);
+	g_tun_up = up;	/* from here on owned by tun_writer */
+	if (pthread_create(&t, NULL, tun_down_thread, (void *)(intptr_t)down) != 0) {
+		close(down);
+		L("tunnel: bridge->phone thread failed - phone->bridge only");
 		return;
 	}
 	pthread_detach(t);
-	g_tun_up = up;
 	L("tunnel: FIFOs open - iAP2 inside the CarPlay session on");
 }
 
-/* phone/session -> bridge; never blocks the AirPlay thread for long */
+/* phone/session -> bridge: queues one whole record [kind][len u32 BE][data]; never blocks */
 static int tun_send(uint8_t kind, const void *data, uint32_t n)
 {
 	pthread_once(&g_tun_once, tun_open);
 	if (g_tun_up < 0) return -1;
-	unsigned char h[5] = {kind, (unsigned char)(n >> 24), (unsigned char)(n >> 16), (unsigned char)(n >> 8), (unsigned char)n};
-	const unsigned char *parts[2] = {h, data};
-	size_t lens[2] = {5, n};
-	int ok = 0, waited = 0;
-	pthread_mutex_lock(&g_tun_mu);
-	for (int i = 0; i < 2 && waited < 1000; i++) {
-		size_t off = 0;
-		while (off < lens[i] && waited < 1000) {
-			ssize_t w = write(g_tun_up, parts[i] + off, lens[i] - off);
-			if (w > 0) { off += (size_t)w; continue; }
-			if (w < 0 && errno != EAGAIN && errno != EINTR) { waited = 1000; break; }
-			struct pollfd pf = {g_tun_up, POLLOUT, 0};
-			poll(&pf, 1, 50), waited += 50;
-		}
-		ok = off == lens[i];
+	if (n > TUN_MAX) {
+		tunq_drop_log(kind, n, "record over the bridge's 1 MiB limit");
+		return -1;
 	}
-	pthread_mutex_unlock(&g_tun_mu);
-	if (!ok) L("tunnel: bridge not reading - %u bytes (kind %u) lost", n, kind);
-	return ok ? 0 : -1;
+	struct tunrec *r = malloc(sizeof *r + 5 + (size_t)n);
+	if (!r) {
+		tunq_drop_log(kind, n, "out of memory");
+		return -1;
+	}
+	r->next = NULL;
+	r->len = 5 + (size_t)n;
+	r->b[0] = kind;
+	r->b[1] = (unsigned char)(n >> 24), r->b[2] = (unsigned char)(n >> 16);
+	r->b[3] = (unsigned char)(n >> 8), r->b[4] = (unsigned char)n;
+	if (n) memcpy(r->b + 5, data, n);
+	pthread_mutex_lock(&g_tunq_mu);
+	int room = g_tunq_n < TUNQ_RECS && (g_tunq_n == 0 || g_tunq_bytes + r->len <= TUNQ_BYTES);
+	unsigned purged = 0;
+	if (!room && kind != 2) {
+		/* session start/end always get in: they reset the bridge's view, so queued phone data
+		 * (all but the head, which tun_writer may be writing right now) is dropped for them */
+		struct tunrec *prev = g_tunq_head;
+		while (prev && prev->next) {
+			struct tunrec *q = prev->next;
+			if (q->b[0] != 2) { prev = q; continue; }
+			prev->next = q->next;
+			if (g_tunq_tail == q) g_tunq_tail = prev;
+			g_tunq_n--;
+			g_tunq_bytes -= q->len;
+			free(q);
+			purged++;
+		}
+		g_tunq_dropped += purged;
+		room = 1;
+	}
+	if (room) {
+		if (g_tunq_tail) g_tunq_tail->next = r;
+		else g_tunq_head = r;
+		g_tunq_tail = r;
+		g_tunq_n++;
+		g_tunq_bytes += r->len;
+		pthread_cond_signal(&g_tunq_cv);
+	}
+	pthread_mutex_unlock(&g_tunq_mu);
+	if (purged)
+		L("tunnel: queue full - %u queued phone data record(s) dropped to admit a session %s record", purged,
+		  kind == 1 ? "start" : "end");
+	if (!room) {
+		free(r);
+		tunq_drop_log(kind, n, "bridge not reading, queue full");
+		return -1;
+	}
+	return 0;
 }
 
 static int is_session_data(const void *params, const unsigned char **p, long *n)
@@ -800,16 +939,20 @@ static int session_command(void *session, const void *cmd, const void *params, c
 {
 	static char seen[24][32];
 	static int nseen;
+	static pthread_mutex_t seen_mu = PTHREAD_MUTEX_INITIALIZER;
 	static CFCStrFn cstr;
 	if (!cstr) cstr = (CFCStrFn)dlsym(RTLD_DEFAULT, "CFStringGetCStringPtr");
 	const char *name = cmd && cstr ? cstr(cmd, 0x08000100) : NULL;
 	if (!name) return 0;
-	int known = 0;
-	for (int i = 0; i < nseen; i++) known |= strcmp(seen[i], name) == 0;
+	int known = 0, fresh = 0;
+	pthread_mutex_lock(&seen_mu);
+	for (int i = 0; i < nseen && i < 24; i++) known |= strncmp(seen[i], name, sizeof seen[0] - 1) == 0;
 	if (!known && nseen < 24) {
 		snprintf(seen[nseen++], sizeof seen[0], "%s", name);
-		L("session command \"%s\" (via %s)", name, via);
+		fresh = 1;
 	}
+	pthread_mutex_unlock(&seen_mu);
+	if (fresh) L("session command \"%s\" (via %s)", name, via);
 	if (disabled()) return 0;
 	if (strcmp(name, "startSession") == 0) {
 		if (!session_is_wireless(session)) {
@@ -865,6 +1008,13 @@ EXPORT void AirPlayReceiverSessionPlatformFinalize(void *session)
 		ended = 1;
 	}
 	pthread_mutex_unlock(&g_sess_mu);
+	if (session) {	/* a bridge->phone send still on this session: let it finish first (unless the
+			 * send itself dropped the last reference, i.e. we are inside it on its thread) */
+		pthread_mutex_lock(&g_busy_mu);
+		while (g_busy_session == session && !pthread_equal(g_busy_thread, pthread_self()))
+			pthread_cond_wait(&g_busy_cv, &g_busy_mu);
+		pthread_mutex_unlock(&g_busy_mu);
+	}
 	if (ended) {
 		tun_send(3, NULL, 0);
 		L("tunnel: session ended (%lu in, %lu out, %lu failed)", g_tun_in, g_tun_out, g_tun_fail);
@@ -945,7 +1095,25 @@ out:
 #define IAP_STREAM_UUID "E9459FD0-BCAD-4C45-820F-1E72447EF2F2"
 typedef int32_t (*DeriveFn)(void *ps, const void *salt, size_t salt_len, const void *info, size_t info_len,
 			    size_t key_len, void *out);
-static void *g_pairing;		/* pair-verify session of the connection that derived control keys */
+static void *g_pairing;		/* pair-verify session of the connection that derived control keys (retained) */
+static pthread_mutex_t g_pairing_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* CFRetain(ps) if it is a PairingSession, else NULL (no CF: the pointer is kept unretained as before) */
+static void *pairing_retain(void *ps, int *retained)
+{
+	static void *(*retain)(const void *);
+	static unsigned long (*tid)(const void *), (*ptid)(void);
+	if (!retain) {
+		tid = (unsigned long (*)(const void *))dlsym(RTLD_DEFAULT, "CFGetTypeID");
+		ptid = (unsigned long (*)(void))dlsym(RTLD_DEFAULT, "PairingSessionGetTypeID");
+		retain = (void *(*)(const void *))dlsym(RTLD_DEFAULT, "CFRetain");
+	}
+	*retained = 0;
+	if (!ps || !retain || !tid || !ptid || tid(ps) != ptid()) return ps;
+	*retained = 1;
+	return retain(ps);
+}
+static int g_pairing_retained;
 
 EXPORT int32_t PairingSessionDeriveKey(void *ps, const void *salt, size_t salt_len, const void *info, size_t info_len,
 				       size_t key_len, void *out)
@@ -953,9 +1121,21 @@ EXPORT int32_t PairingSessionDeriveKey(void *ps, const void *salt, size_t salt_l
 	static DeriveFn real;
 	if (!real) real = (DeriveFn)next("PairingSessionDeriveKey");
 	if (!real) return ERR_PARAM;
-	if (salt && salt_len == 12 && memcmp(salt, "Control-Salt", 12) == 0 && ps != g_pairing) {
-		g_pairing = ps;
-		L("pairing: control keys derived (session %p) - kept for the iAP data stream", ps);
+	if (salt && salt_len == 12 && memcmp(salt, "Control-Salt", 12) == 0) {
+		void *old = NULL;
+		int old_retained = 0, fresh = 0;
+		pthread_mutex_lock(&g_pairing_mu);
+		if (ps != g_pairing) {	/* the caller holds ps: retaining it here is safe */
+			old = g_pairing, old_retained = g_pairing_retained;
+			g_pairing = pairing_retain(ps, &g_pairing_retained);
+			fresh = 1;
+		}
+		pthread_mutex_unlock(&g_pairing_mu);
+		if (old && old_retained) {
+			void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
+			if (rel) rel(old);
+		}
+		if (fresh) L("pairing: control keys derived (session %p) - kept for the iAP data stream", ps);
 	}
 	return real(ps, salt, salt_len, info, info_len, key_len, out);
 }
@@ -1010,11 +1190,28 @@ static void *ds_thread(void *arg)
 			break;
 		}
 		if (d->gen != g_ds_gen) { close(cfd); break; }
+		/* a phone that vanishes without a FIN (Wi-Fi gone) ends the read by keepalive; a newer
+		 * SETUP (g_ds_gen moved on) ends this thread at the next poll */
+		int one = 1, idle = 10, intvl = 5, cnt = 3;
+		(void)setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+		(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+		(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+		(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
 		L("iAP data stream: phone connected");
 		size_t have = 0, phave = 0;
 		uint64_t ctr = 0;
+		int superseded = 0;
 		for (;;) {
+			struct pollfd cp = {cfd, POLLIN, 0};
+			int cr = poll(&cp, 1, 1000);
+			if (d->gen != g_ds_gen) { superseded = 1; break; }
+			if (cr == 0) continue;
+			if (cr < 0) {
+				if (errno == EINTR) continue;
+				break;
+			}
 			ssize_t r = read(cfd, sealed + have, 0x4000 + 18 + 65536 - have);
+			if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
 			if (r <= 0) break;
 			have += (size_t)r;
 			size_t off = 0;
@@ -1040,7 +1237,9 @@ static void *ds_thread(void *arg)
 			ds_packages(plain, &phave);
 		}
 		close(cfd);
-		L("iAP data stream: connection closed (%llu frames)", (unsigned long long)ctr);
+		L("iAP data stream: connection closed (%llu frames)%s", (unsigned long long)ctr,
+		  superseded ? " - superseded by a newer SETUP" : "");
+		if (superseded) break;
 	}
 	if (!open_frame) L("iAP data stream: chacha20_poly1305_decrypt_all_64x64 missing");
 	close(d->lfd);
@@ -1118,15 +1317,24 @@ static void data_stream_setup(const void *request, void **response)
 	if (!iap_stream_seed(request, &seed)) return;
 	static DeriveFn derive;
 	if (!derive) derive = (DeriveFn)next("PairingSessionDeriveKey");
-	if (!g_pairing || !derive) {
+	void (*cfrel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
+	void *ps = NULL;
+	int ps_retained = 0;
+	pthread_mutex_lock(&g_pairing_mu);
+	if (g_pairing) ps = g_pairing_retained ? pairing_retain(g_pairing, &ps_retained) : g_pairing;
+	pthread_mutex_unlock(&g_pairing_mu);
+	if (!ps || !derive) {
 		L("iAP data stream: SETUP but no pair-verify session seen - left to the SDK");
+		if (ps && ps_retained && cfrel) cfrel(ps);
 		return;
 	}
 	struct ds *d = calloc(1, sizeof *d);
 	char salt[48];
 	int n = snprintf(salt, sizeof salt, "DataStream-Salt%llu", (unsigned long long)seed);
 	static const char info[] = "DataStream-Output-Encryption-Key";
-	if (!d || derive(g_pairing, salt, (size_t)n, info, sizeof info - 1, 32, d->key) != 0) {
+	int dr = d ? derive(ps, salt, (size_t)n, info, sizeof info - 1, 32, d->key) : -1;
+	if (ps_retained && cfrel) cfrel(ps);
+	if (dr != 0) {
 		L("iAP data stream: key derivation failed");
 		free(d);
 		return;
@@ -1251,6 +1459,10 @@ static struct {
 	void *(*event_new_stream_start)(const char *);
 	void *(*event_new_caps)(void *);
 	void *(*event_new_segment)(const void *);
+	void *(*event_new_flush_start)(void);	/* optional: AudioConverterReset falls back to a rebuild */
+	void *(*event_new_flush_stop)(int);
+	void *(*element_get_bus)(void *);	/* optional, with bus_set_flushing: nobody pops the bus */
+	void (*bus_set_flushing)(void *, int);
 	void *(*segment_new)(void);
 	void (*segment_init)(void *, int);
 	void (*segment_free)(void *);
@@ -1285,6 +1497,10 @@ static int gst_load(void)
 		S(object_unref, "gst_object_unref") S(app_sink_set_callbacks, "gst_app_sink_set_callbacks")
 		S(app_sink_pull_sample, "gst_app_sink_pull_sample") S(sample_get_buffer, "gst_sample_get_buffer")
 #undef S
+		*(void **)&G.event_new_flush_start = dlsym(RTLD_DEFAULT, "gst_event_new_flush_start");
+		*(void **)&G.event_new_flush_stop = dlsym(RTLD_DEFAULT, "gst_event_new_flush_stop");
+		*(void **)&G.element_get_bus = dlsym(RTLD_DEFAULT, "gst_element_get_bus");
+		*(void **)&G.bus_set_flushing = dlsym(RTLD_DEFAULT, "gst_bus_set_flushing");
 		if (!G.init_check(NULL, NULL, NULL)) { L("gst: gst_init_check failed"); goto out; }
 		G.ok = 1;
 	}
@@ -1307,6 +1523,9 @@ typedef struct {
 	uint8_t *pcm;		/* decoded, not yet handed out */
 	size_t pcm_len, pcm_cap;
 	unsigned long packets, frames_out, silent, errors;
+	unsigned push_fails;	/* pad_push failures in a row (see FillComplexBuffer) */
+	unsigned fail_rebuilds;	/* decoder rebuilds after such runs; past CONV_MAX_REBUILDS: broken */
+	unsigned push_ok;	/* pad_push successes in a row; CONV_HEALTHY_PUSHES of them forgive the rebuilds */
 	struct {		/* audio check on the decoded PCM, see check_audio */
 		double hp_x[2], hp_y[2], prev;	/* high-pass state (mid), previous mid sample */
 		double mid, side, hp, diff, n;	/* this window */
@@ -1327,6 +1546,8 @@ typedef struct {
 } Conv;
 
 #define MAXCONV 16
+#define CONV_MAX_REBUILDS 3
+#define CONV_HEALTHY_PUSHES 500
 static Conv *g_convs[MAXCONV];
 static pthread_mutex_t g_convs_mu = PTHREAD_MUTEX_INITIALIZER;
 static Conv *ours(void *p)
@@ -1381,6 +1602,30 @@ static void pipe_down(Conv *c)
 	c->pipe = c->srcpad = c->sink = NULL;
 }
 
+/* Drops the decoder's state after a flush/seek without tearing the pipeline down (which made the
+ * audio thread rebuild it, plugins and all, on the next packet): FLUSH_START, FLUSH_STOP (reset
+ * time; avdec's flush calls avcodec_flush_buffers), then a fresh SEGMENT, as FLUSH_STOP clears it.
+ * Stream-start and caps stay sticky on the pad. 0 if it could not: the caller rebuilds instead.
+ * c->mu must not be held: FLUSH_STOP takes the decoder's stream lock, held while on_sample runs. */
+static int pipe_flush(Conv *c)
+{
+	if (!c->pipe || !c->srcpad || !G.ok || !G.event_new_flush_start || !G.event_new_flush_stop) return 0;
+	void *start = G.event_new_flush_start(), *stop = G.event_new_flush_stop(1), *seg = G.segment_new();
+	if (!start || !stop || !seg) {
+		if (start) G.mini_object_unref(start);
+		if (stop) G.mini_object_unref(stop);
+		if (seg) G.segment_free(seg);
+		return 0;
+	}
+	G.segment_init(seg, 3 /* GST_FORMAT_TIME */);
+	int ok = G.pad_push_event(c->srcpad, start) != 0;	/* push_event takes the event either way */
+	ok = (G.pad_push_event(c->srcpad, stop) != 0) && ok;
+	void *segev = ok ? G.event_new_segment(seg) : NULL;
+	ok = ok && segev && G.pad_push_event(c->srcpad, segev) != 0;
+	G.segment_free(seg);
+	return ok;
+}
+
 static int pipe_up(Conv *c)
 {
 	if (c->pipe) return 1;
@@ -1397,6 +1642,10 @@ static int pipe_up(Conv *c)
 	void *err = NULL, *dec = NULL, *sinkpad = NULL, *caps = NULL, *seg = NULL;
 	c->pipe = G.parse_launch(desc, &err);
 	if (!c->pipe || err) { L("gst: parse_launch failed (%s)", err ? "error" : "null"); goto fail; }
+	if (G.element_get_bus && G.bus_set_flushing) {	/* the pipeline outlives flushes: drop its messages */
+		void *bus = G.element_get_bus(c->pipe);
+		if (bus) { G.bus_set_flushing(bus, 1); G.object_unref(bus); }
+	}
 	dec = G.bin_get_by_name(c->pipe, "d");
 	c->sink = G.bin_get_by_name(c->pipe, "k");
 	sinkpad = dec ? G.element_get_static_pad(dec, "sink") : NULL;
@@ -1783,7 +2032,11 @@ EXPORT int32_t AudioConverterReset(void *conv)
 		if (!real) real = (ConvFn)next("AudioConverterReset");
 		return real ? real(conv) : 0;
 	}
-	pipe_down(c); /* rebuilt on the next packet: drops decoder state after a flush/seek */
+	/* drops decoder state after a flush/seek; if the flush events fail, rebuilt on the next packet */
+	if (c->enc || !pipe_flush(c)) {
+		if (c->pipe) L("AudioConverterReset: flush failed - decoder rebuilt on the next packet");
+		pipe_down(c);
+	}
 	pthread_mutex_lock(&c->mu);
 	c->pcm_len = 0;
 	c->pending = 0;
@@ -1807,6 +2060,35 @@ EXPORT int32_t AudioConverterSetProperty(void *conv, uint32_t prop, uint32_t siz
 		L("AudioConverterSetProperty: magic cookie %u bytes", size);
 	}
 	return 0;
+}
+
+/* Books one pad_push result. 1: 20 failures in a row, tear the decoder down (rebuilt on the next
+ * packet). Past CONV_MAX_REBUILDS such rebuilds the stream is marked broken (silence); a stretch of
+ * CONV_HEALTHY_PUSHES good pushes clears the count, so scattered transient runs don't add up. */
+static int push_result(Conv *c, int fr)
+{
+	if (fr >= 0) {
+		c->push_fails = 0;
+		if (c->fail_rebuilds && ++c->push_ok >= CONV_HEALTHY_PUSHES) {
+			L("decode: %u packets decoded fine since the last rebuild - rebuild count cleared (was %u)", c->push_ok,
+			  c->fail_rebuilds);
+			c->fail_rebuilds = 0;
+			c->push_ok = 0;
+		}
+		return 0;
+	}
+	c->push_ok = 0;
+	if (++c->push_fails < 20) return 0;
+	c->push_fails = 0;
+	if (++c->fail_rebuilds > CONV_MAX_REBUILDS) {
+		c->broken = 1;	/* pipe_up gives up: this stream plays silence */
+		L("decode: pad_push keeps failing (last %d) after %u rebuilds - decoder off, this stream plays silence", fr,
+		  CONV_MAX_REBUILDS);
+	} else {
+		L("decode: 20 pad_push failures in a row (last %d) - rebuilding the decoder (%u/%u)", fr, c->fail_rebuilds,
+		  CONV_MAX_REBUILDS);
+	}
+	return 1;
 }
 
 EXPORT int32_t AudioConverterFillComplexBuffer(void *conv, InProc proc, void *user, uint32_t *io_frames, ABL *out,
@@ -1847,6 +2129,7 @@ EXPORT int32_t AudioConverterFillComplexBuffer(void *conv, InProc proc, void *us
 			int fr = G.pad_push(c->srcpad, b); /* decodes synchronously; on_sample appends PCM */
 			if (c->src.fmt == FMT_AAC) decode_time(mono_ms() - t0);
 			if (fr < 0 && c->errors++ < 5) L("decode: pad_push -> %d (packet %u bytes)", fr, in.b[0].size);
+			if (push_result(c, fr)) pipe_down(c); /* the next packet's pipe_up builds a fresh one */
 		}
 	}
 	pthread_mutex_lock(&c->mu);
@@ -1854,6 +2137,7 @@ EXPORT int32_t AudioConverterFillComplexBuffer(void *conv, InProc proc, void *us
 	if (c->pcm_len == have_before && c->pcm_len < (size_t)c->pkt_frames * bpf) {
 		/* nothing decoded for this packet: keep the timeline with one packet of silence */
 		frames = c->pkt_frames;
+		if (frames > cap) frames = cap;   /* never past the output buffer */
 		memset(out->b[0].data, 0, (size_t)frames * bpf);
 		wav_write(c, out->b[0].data, frames);
 		c->silent++;
@@ -2244,11 +2528,14 @@ static void np_put_le32(uint8_t *p, uint32_t v)
 	p[2] = (uint8_t)((v >> 16) & 0xff);
 	p[3] = (uint8_t)((v >> 24) & 0xff);
 }
-static int np_read_full(int fd, void *buf, size_t n)
+/* reads n bytes; on failure says why in *why (logged by the caller, rate-limited) */
+static int np_read_full(int fd, void *buf, size_t n, const char **why, size_t *left)
 {
 	uint8_t *p = (uint8_t *)buf;
 	double deadline = mono_ms() + 1500.0;
+	*why = NULL;
 	while (n > 0) {
+		*left = n;
 		ssize_t r = read(fd, p, n);
 		if (r > 0) {
 			p += (size_t)r;
@@ -2256,43 +2543,68 @@ static int np_read_full(int fd, void *buf, size_t n)
 			deadline = mono_ms() + 1500.0;
 			continue;
 		}
-		if (r == 0) {
-			L("iap2sock: cpnp.down EOF (%zu bytes remaining)", n);
-			return -1;
-		}
+		if (r == 0) { *why = "EOF"; return -1; }
 		if (errno == EINTR) continue;
-		if (errno != EAGAIN && errno != EWOULDBLOCK) {
-			L("iap2sock: cpnp.down read error errno=%d (%zu bytes remaining)", errno, n);
-			return -1;
-		}
+		if (errno != EAGAIN && errno != EWOULDBLOCK) { *why = "read error"; return -1; }
 		double rem = deadline - mono_ms();
 		int wait_ms = rem > 0.0 ? (int)(rem + 0.999) : 0;
-		if (wait_ms <= 0) {
-			L("iap2sock: cpnp.down read timeout (%zu bytes remaining)", n);
-			return -1;
-		}
+		if (wait_ms <= 0) { *why = "read timeout"; return -1; }
 		struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
 		int pr = poll(&pfd, 1, wait_ms);
 		if (pr < 0) {
 			if (errno == EINTR) continue;
-			L("iap2sock: cpnp.down poll error errno=%d (%zu bytes remaining)", errno, n);
+			*why = "poll error";
 			return -1;
 		}
-		if (pr == 0) {
-			L("iap2sock: cpnp.down read timeout (%zu bytes remaining)", n);
-			return -1;
-		}
-		if (pfd.revents & (POLLERR | POLLNVAL)) {
-			L("iap2sock: cpnp.down poll revents=0x%x (%zu bytes remaining)", pfd.revents, n);
-			return -1;
-		}
-		if (!(pfd.revents & (POLLIN | POLLHUP))) {
-			L("iap2sock: cpnp.down unexpected poll revents=0x%x (%zu bytes remaining)", pfd.revents, n);
-			return -1;
-		}
+		if (pr == 0) { *why = "read timeout"; return -1; }
+		if (pfd.revents & (POLLERR | POLLNVAL)) { *why = "poll error"; return -1; }
+		if (!(pfd.revents & (POLLIN | POLLHUP))) { *why = "unexpected poll event"; return -1; }
 	}
+	*left = 0;
 	return 0;
 }
+
+/* opens NP_DOWN as connect() does: O_RDWR|O_NONBLOCK (never EOF, never blocks), stale bytes drained */
+static int np_open_drained(size_t *drained_out)
+{
+	size_t drained = 0;
+	int np_fd = open(NP_DOWN, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	if (np_fd >= 0) {
+		uint8_t drain[4096];
+		while (drained < 4u * 1024u * 1024u) {
+			ssize_t dr = read(np_fd, drain, sizeof drain);
+			if (dr > 0) {
+				drained += (size_t)dr;
+				continue;
+			}
+			if (dr < 0 && errno == EINTR) continue;
+			break;
+		}
+	}
+	*drained_out = drained;
+	return np_fd;
+}
+
+/* after a torn or implausible frame: reopen the FIFO and drop whatever is left in it, so the next
+ * frame from iap2bt starts clean. Logged at most every 5 s (with the count in between). */
+static void np_reset(int *np_fd, const char *why, size_t left, uint32_t tlen)
+{
+	static unsigned long resets, last_logged;
+	static long long last_ms;
+	if (*np_fd >= 0) close(*np_fd);
+	size_t drained = 0;
+	*np_fd = np_open_drained(&drained);
+	unsigned long k = __atomic_add_fetch(&resets, 1ul, __ATOMIC_RELAXED);
+	long long now = (long long)mono_ms(), prev = __atomic_load_n(&last_ms, __ATOMIC_RELAXED);
+	if (k <= 3 || now - prev >= 5000) {
+		__atomic_store_n(&last_ms, now, __ATOMIC_RELAXED);
+		unsigned long since = k - __atomic_exchange_n(&last_logged, k, __ATOMIC_RELAXED);
+		L("iap2sock: cpnp.down %s (len %u, %zu bytes short) - FIFO reopened, %zu stale byte(s) dropped%s "
+		  "(%lu reset(s), %lu since last report)", why, tlen, left, drained, *np_fd < 0 ? ", REOPEN FAILED" : "",
+		  k, since);
+	}
+}
+
 static int np_send_full(int fd, const void *buf, size_t n)
 {
 	const uint8_t *p = (const uint8_t *)buf;
@@ -2337,37 +2649,31 @@ struct np_proxy {
 static int np_handle_down(struct np_proxy *p, short revents, int have_handle, uint32_t app_handle,
 			  int *dropped_early, unsigned long *injected)
 {
+	const char *why = NULL;
+	size_t left = 0;
 	if (!(revents & POLLIN)) {
-		L("iap2sock: cpnp.down poll revents=0x%x - closing FIFO", revents);
-		close(p->np_fd);
-		p->np_fd = -1;
+		np_reset(&p->np_fd, revents & POLLNVAL ? "fd invalid" : "poll error", 0, 0);
 		return 0;
 	}
 	uint8_t hdr[4];
-	if (np_read_full(p->np_fd, hdr, 4) < 0) {
-		close(p->np_fd);
-		p->np_fd = -1;
+	if (np_read_full(p->np_fd, hdr, 4, &why, &left) < 0) {
+		np_reset(&p->np_fd, why, left, 0);
 		return 0;
 	}
 	uint32_t tlen = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
 			((uint32_t)hdr[2] << 8) | (uint32_t)hdr[3];
 	if (tlen < 64 || tlen > NP_MAX) {
-		L("iap2sock: implausible cpnp.down frame len=%u - closing FIFO", tlen);
-		close(p->np_fd);
-		p->np_fd = -1;
+		np_reset(&p->np_fd, "implausible frame length", 0, tlen);
 		return 0;
 	}
 	uint8_t *tbuf = malloc(tlen);
 	if (!tbuf) {
-		L("iap2sock: cpnp.down malloc(%u) failed - closing FIFO", tlen);
-		close(p->np_fd);
-		p->np_fd = -1;
+		np_reset(&p->np_fd, "out of memory", tlen, tlen);
 		return 0;
 	}
-	if (np_read_full(p->np_fd, tbuf, tlen) < 0) {
+	if (np_read_full(p->np_fd, tbuf, tlen, &why, &left) < 0) {
 		free(tbuf);
-		close(p->np_fd);
-		p->np_fd = -1;
+		np_reset(&p->np_fd, why, left, tlen);
 		return 0;
 	}
 	if (have_handle) {
@@ -2395,7 +2701,7 @@ static void *np_proxy_thread(void *arg)
 	uint32_t app_handle = 0;
 	int have_handle = 0, dropped_early = 0;
 	unsigned long injected = 0;
-	double next_probe_ms = p->real_fd < 0 ? mono_ms() + NP_UPSTREAM_PROBE_MS : 0.0;
+	double next_probe_ms = p->real_fd < 0 ? mono_ms() + NP_UPSTREAM_PROBE_MS : 0.0, next_np_ms = 0.0;
 
 	while (rbuf && p->gen == __atomic_load_n(&g_np_gen, __ATOMIC_ACQUIRE)) {
 		struct pollfd pf[3] = {0};
@@ -2445,6 +2751,15 @@ static void *np_proxy_thread(void *arg)
 		if (pr > 0 && p->np_fd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLNVAL))) {
 			if (np_handle_down(p, pf[2].revents, have_handle, app_handle, &dropped_early, &injected) < 0)
 				break;
+		}
+		if (p->np_fd < 0) {	/* a reopen after a bad frame failed: try again now and then */
+			double now = mono_ms();
+			if (now >= next_np_ms) {
+				size_t drained = 0;
+				next_np_ms = now + 5000.0;
+				p->np_fd = np_open_drained(&drained);
+				if (p->np_fd >= 0) L("iap2sock: cpnp.down reopened (%zu stale byte(s) dropped)", drained);
+			}
 		}
 
 		if (p->real_fd < 0 && p->real_connect && p->srv_len > 0 && !np_wireless_active()) {
@@ -2535,23 +2850,11 @@ EXPORT int connect(int fd, const struct sockaddr *addr, socklen_t len)
 				}
 
 				int sv[2] = {-1, -1};
-				int np_fd = open(NP_DOWN, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-				if (np_fd >= 0) {
-					uint8_t drain[4096];
-					size_t drained = 0;
-					while (drained < 4u * 1024u * 1024u) {
-						ssize_t dr = read(np_fd, drain, sizeof drain);
-						if (dr > 0) {
-							drained += (size_t)dr;
-							continue;
-						}
-						if (dr < 0 && errno == EINTR) continue;
-						break;
-					}
-					if (drained > 0)
-						L("iap2sock: drained %zu stale byte(s) from %s%s",
-						  drained, NP_DOWN, drained >= 4u * 1024u * 1024u ? " (cap reached)" : "");
-				}
+				size_t drained = 0;
+				int np_fd = np_open_drained(&drained);
+				if (drained > 0)
+					L("iap2sock: drained %zu stale byte(s) from %s%s",
+					  drained, NP_DOWN, drained >= 4u * 1024u * 1024u ? " (cap reached)" : "");
 				if (np_fd >= 0 && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
 					int orig_fl = fcntl(fd, F_GETFL);
 					int orig_fd = fcntl(fd, F_GETFD);
@@ -2747,13 +3050,13 @@ __attribute__((constructor)) static void hello(void)
 		verbose_airplay_logs();
 		/* If AppProjection crashed and was relaunched mid-session while iap2bt is still running,
 		 * notify the bridge non-blockingly so it clears any zombie tunnel state and reconnects.
-		 * At cold boot (no reader on TUN_UP yet) O_WRONLY|O_NONBLOCK returns ENXIO immediately. */
+		 * At cold boot (no reader on TUN_UP yet) O_WRONLY|O_NONBLOCK returns ENXIO immediately, and
+		 * nothing is sent. The End record itself goes through the tunnel's queue and writer. */
 		int fd = open(TUN_UP, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
 		if (fd >= 0) {
-			static const unsigned char end_rec[5] = {3, 0, 0, 0, 0};
-			if (write(fd, end_rec, sizeof end_rec) == (ssize_t)sizeof end_rec)
-				L("tunnel: notified bridge of fresh AppProjection start (pid %d)", (int)getpid());
 			close(fd);
+			if (tun_send(3, NULL, 0) == 0)
+				L("tunnel: notified bridge of fresh AppProjection start (pid %d)", (int)getpid());
 		}
 	}
 	load_srcvers();

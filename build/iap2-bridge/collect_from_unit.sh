@@ -4,7 +4,17 @@
 set -eu
 D=$(cd "$(dirname "$0")" && pwd)
 HOST=${HOST:?usage: HOST=<ssh-user>@<unit> PORT=2222 $0}; PORT=${PORT:-2222}
-SSH="ssh -p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 $HOST"
+SSH="ssh -p $PORT -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 $HOST"
+# first contact: pins the unit's host key (accept-new); a changed key stops here with the fix
+_kerr=$($SSH true 2>&1 >/dev/null) || {
+	printf '%s\n' "$_kerr" >&2
+	case "$_kerr" in *"IDENTIFICATION HAS CHANGED"*|*"Host key verification failed"*)
+		_kh=${HOST#*@}; [ "$PORT" = 22 ] || _kh="[$_kh]:$PORT"
+		echo "The unit's SSH host key differs from the one in ~/.ssh/known_hosts (reflashed or a different" >&2
+		echo "unit?). If that is expected, remove the old key and retry:  ssh-keygen -R '$_kh'" >&2 ;;
+	esac
+	exit 1
+}
 echo "=== unit facts ==="
 $SSH 'echo -n "vbtd final: "; readlink -f /tmp/vbtd; ls -l /app/bin/vbtd /tmp/vbtd 2>/dev/null
   echo -n "framework: "; sha256sum /app/lib/libCarPlayAppFramework.so 2>/dev/null | cut -d" " -f1

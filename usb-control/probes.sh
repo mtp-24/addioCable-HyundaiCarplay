@@ -141,10 +141,18 @@ kill $P1 $P2 2>/dev/null
 echo "capture done" > /rw_data/om/settings-capture.done
 CAPEOF
 	chmod 755 /tmp/capture-settings.sh
-	[ -f /rw_data/om/settings-capture.pid ] && kill "$(cat /rw_data/om/settings-capture.pid)" 2>/dev/null
+	# the pid file lives on tmpfs (a pid from an earlier boot means nothing), and the pid is only
+	# killed while it is still our capture script
+	CAP_PID=/run/iap2bt/settings-capture.pid
+	mkdir -p /run/iap2bt 2>/dev/null
+	rm -f /rw_data/om/settings-capture.pid
+	_cp=$(cat "$CAP_PID" 2>/dev/null)
+	case "$_cp" in ''|*[!0-9]*) ;; *)
+		case "$(tr '\0' ' ' 2>/dev/null < "/proc/$_cp/cmdline")" in *capture-settings.sh*) kill "$_cp" 2>/dev/null ;; esac ;;
+	esac
 	rm -f /rw_data/om/settings-capture.done
 	setsid /tmp/capture-settings.sh "$SES" >/dev/null 2>&1 &
-	echo $! > /rw_data/om/settings-capture.pid
+	echo $! > "$CAP_PID"
 	log "capture-settings: recording session+system bus for 100 s"
 	: > "$usb_root/collect"
 	mv "$usb_root/capture-settings" "$usb_root/capture-settings.done" 2>/dev/null

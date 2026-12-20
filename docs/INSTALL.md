@@ -31,14 +31,25 @@ The proprietary unit files and the AP PSK are never committed or redistributed.
 
 1. Plug the stick into the Mac: `./install.sh /Volumes/<STICK>`.
    It copies the bundle, backs up the existing `payload.sh`, and arms the `deploy` marker.
+   It also writes the hotspot passphrase to `iap2_ap.txt` at the root of the stick (`psk=...`,
+   24 random characters) unless the stick already has one, which is kept. The release itself
+   carries no passphrase: the unit reads it from `iap2_ap.txt` whenever the stick is inserted,
+   so keep the stick (and that file) private. To choose your own, edit the `psk=` line (8-63
+   characters, no quotes); an `ssid=` line in the same file renames the hotspot.
 2. Engine/accessory on, head unit fully started. Insert the stick.
    The payload runs `scripts/preflight.sh` first: root, the stock `vbtd-51` and
-   `libCarPlayAppFramework.so` hashes (`260128` or `260820`), and the Broadcom Wi-Fi radio. If
+   `libCarPlayAppFramework.so` hashes (`260128`, `260820` or `260319`), and the Broadcom Wi-Fi radio. If
    anything differs it writes `INSTALL.log` on the stick and **changes nothing**.
 3. Supported unit: the deploy installs `/rw_data/om/iap2/*`, the boot unit and `autostart`, then
-   reboots. Remove the stick while it reboots.
+   reboots. Leave the stick in through that reboot until CarPlay first connects: the hotspot
+   passphrase comes from `iap2_ap.txt` on the stick (the deploy also stores an owner-only copy in
+   `/rw_data/om/iap2/iap2_ap.txt`, and the unit remembers the configuration that went on air).
 4. Pair the iPhone once over Bluetooth ("Ioniq 6"); it receives the AP credentials and starts
-   CarPlay. The AP is `IONIQ6-CarPlay`; its PSK is in `iap2/iap2_bridge.sh` (keep it secret).
+   CarPlay. The AP is `IONIQ6-CarPlay` (or the `ssid=` from `iap2_ap.txt`); its passphrase is
+   the `psk=` line of `iap2_ap.txt` on the stick, which the iPhone gets over Bluetooth - you only
+   need it to join the hotspot from another device. A release built with
+   `scripts/make-release.sh --with-psk` (named `-PRIVATE`) embeds the build's passphrase instead;
+   never share that one.
 5. Verify: `INSTALL.log` ends with `OK: supported`; `collected/` and
    `/rw_data/om/iap2-bridge-boot.log` show the milestones (shim, patched vbtd, AP, `iap2bt`).
 

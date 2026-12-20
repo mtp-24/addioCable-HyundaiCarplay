@@ -14,24 +14,34 @@ B=$D/bundle
 STOCK=$D/vbtd51-stock
 SSID=${SSID:-IONIQ6-CarPlay}
 PSK_FILE=$D/AP.txt
-if [ -s "$PSK_FILE" ]; then PSK=$(cat "$PSK_FILE"); else PSK=$(python3 -c 'import secrets;print(secrets.token_hex(12))'); echo "$PSK" > "$PSK_FILE"; fi
+# AP.txt holds the hotspot passphrase: created owner-only, never echoed (DEPLOY.md shows its length)
+if [ -s "$PSK_FILE" ]; then PSK=$(cat "$PSK_FILE"); else
+  PSK=$(python3 -I -c 'import secrets;print(secrets.token_hex(12))')
+  ( umask 077; echo "$PSK" > "$PSK_FILE" )
+fi
+chmod 600 "$PSK_FILE" 2>/dev/null || true
 
 [ -s "$STOCK" ] || { echo "missing $STOCK (the unit's vbtd-51)"; exit 1; }
 sha=$(shasum -a 256 "$STOCK" | cut -d' ' -f1)
 mkdir -p "$B" "$D/out"
 PATCH_260128_INC="$D/vbtd_patch.inc"
 PATCH_260820_INC="$D/vbtd_patch_260820.inc"
+PATCH_260319_INC="$D/vbtd_patch_260319.inc"
 case "$sha" in
   55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0)
     python3 -I "$D/mkpatch_mac.py" "$STOCK" "$D/out/vbtd-51.patched" "$D/out/vbtd_patch.inc" | tail -1
-    PATCH_260128_INC="$D/out/vbtd_patch.inc"
+    PATCH_260128_INC="$D/out/vbtd_patch.inc"; PFX=VBTD
     ;;
   36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16)
     python3 -I "$D/mkpatch_mac.py" "$STOCK" "$D/out/vbtd-51.patched" "$D/out/vbtd_patch_260820.inc" VBTD_260820 | tail -1
-    PATCH_260820_INC="$D/out/vbtd_patch_260820.inc"
+    PATCH_260820_INC="$D/out/vbtd_patch_260820.inc"; PFX=VBTD_260820
+    ;;
+  e3347501b573d90e533ee915268d9cbe0a00931d8063d082e427c2af3061a387)
+    python3 -I "$D/mkpatch_mac.py" "$STOCK" "$D/out/vbtd-51.patched" "$D/out/vbtd_patch_260319.inc" VBTD_260319 | tail -1
+    PATCH_260319_INC="$D/out/vbtd_patch_260319.inc"; PFX=VBTD_260319
     ;;
   *)
-    echo "stock vbtd sha mismatch: $sha (expected 260128 55e21d07... or 260820 36276845...)"
+    echo "stock vbtd sha mismatch: $sha (expected 260128 55e21d07..., 260820 36276845... or 260319 e3347501...)"
     exit 1
     ;;
 esac
@@ -46,7 +56,8 @@ cp "$IAP" "$B/iap2bt"
 if [ -n "${CPINC:-}" ] && [ -s "$CPINC" ]; then
   [ "$CPINC" -ef "$D/out/cpaac.inc" ] || cp "$CPINC" "$D/out/cpaac.inc"
   src=$(sed -n 's/^CPAAC_REAL=//p' "$CPINC")
-  [ -s "$(dirname "$CPINC")/libcpaac.so" ] && cp "$(dirname "$CPINC")/libcpaac.so" "$B/libcpaac.so"
+  if [ -s "$(dirname "$CPINC")/libcpaac.so" ]; then cp "$(dirname "$CPINC")/libcpaac.so" "$B/libcpaac.so"
+  else echo "warn: $CPINC has no libcpaac.so next to it - removing any stale bundle/libcpaac.so"; rm -f "$B/libcpaac.so"; fi
 else
   cat > "$D/out/cpaac.inc" <<'EOF'
 # placeholder: libcpaac.so not built for this unit yet (rebuild with the unit's libCarPlayAppFramework.so)
@@ -60,7 +71,8 @@ fi
 HUDSHIM_SRC=$SHARE/hudshim/hudshim.c
 if [ -n "${HUDSHIM_INC:-}" ] && [ -s "$HUDSHIM_INC" ]; then
   [ "$HUDSHIM_INC" -ef "$D/out/hudshim.inc" ] || cp "$HUDSHIM_INC" "$D/out/hudshim.inc"
-  [ -s "$(dirname "$HUDSHIM_INC")/libhudshim.so" ] && cp "$(dirname "$HUDSHIM_INC")/libhudshim.so" "$B/libhudshim.so"
+  if [ -s "$(dirname "$HUDSHIM_INC")/libhudshim.so" ]; then cp "$(dirname "$HUDSHIM_INC")/libhudshim.so" "$B/libhudshim.so"
+  else echo "warn: $HUDSHIM_INC has no libhudshim.so next to it - removing any stale bundle/libhudshim.so"; rm -f "$B/libhudshim.so"; fi
 elif [ -s "$D/unitlibs/libc.so.6" ] && [ -s "$D/unitlibs/libdl.so.2" ] && [ -s "$HUDSHIM_SRC" ]; then
   if [ ! -s "$D/out/libhudshim.so" ] || [ ! -s "$D/out/hudshim.inc" ] || \
      [ "$HUDSHIM_SRC" -nt "$D/out/libhudshim.so" ] || [ "$D/build_hudshim_zig.sh" -nt "$D/out/libhudshim.so" ]; then
@@ -78,15 +90,30 @@ EOF
   rm -f "$B/libhudshim.so"
 fi
 # 4. script
-PATCH_260820_INC="$PATCH_260820_INC" python3 -I "$D/gen_iap2_bridge.py" "$TPL" "$PATCH_260128_INC" "$D/out/cpaac.inc" "$B/iap2_bridge.sh" "$SSID" "$PSK" "$D/out/hudshim.inc"
-chmod 755 "$B/iap2_bridge.sh" "$B/iap2bt"
+PATCH_260820_INC="$PATCH_260820_INC" PATCH_260319_INC="$PATCH_260319_INC" python3 -I "$D/gen_iap2_bridge.py" "$TPL" "$PATCH_260128_INC" "$D/out/cpaac.inc" "$B/iap2_bridge.sh" "$SSID" "$PSK" "$D/out/hudshim.inc"
+# the generated script embeds this build's hotspot passphrase: owner-only
+chmod 700 "$B/iap2_bridge.sh"; chmod 755 "$B/iap2bt"
 [ -s "$B/libhudshim.so" ] && chmod 755 "$B/libhudshim.so"
 
 # 5. checks
 bash -n "$B/iap2_bridge.sh" || { echo "generated script fails bash -n"; exit 1; }
 file "$B/iap2bt" | grep -q "ELF 64-bit LSB" || { echo "iap2bt is not an x86-64 ELF"; exit 1; }
-psha=$(shasum -a 256 "$D/out/vbtd-51.patched" | cut -c1-16)
-grep -qE "VBTD(_260820)?_PATCHED_SHA=$psha" "$B/iap2_bridge.sh" || { echo "script does not embed our patched vbtd sha"; exit 1; }
+psha_full=$(shasum -a 256 "$D/out/vbtd-51.patched" | cut -d' ' -f1)
+psha=$(printf '%s' "$psha_full" | cut -c1-16)
+# the stock build detected above decides the prefix: an unprefixed VBTD_PATCHED_SHA= is the 260128 slot
+grep -qx "${PFX}_PATCHED_SHA=$psha_full" "$B/iap2_bridge.sh" || { echo "script does not embed our patched vbtd sha as ${PFX}_PATCHED_SHA"; exit 1; }
+# the shared objects in the bundle must be the ones the script will verify on the unit
+inc_val(){ sed -n "s/^$1=//p" "$B/iap2_bridge.sh" | head -1 | tr -d '"'"'"; }
+for pair in libcpaac.so:CPAAC_SHA libhudshim.so:HUDSHIM_SHA; do
+  so=${pair%%:*}; var=${pair#*:}; want=$(inc_val "$var")
+  if [ -s "$B/$so" ]; then
+    got=$(shasum -a 256 "$B/$so" | cut -d' ' -f1)
+    [ -n "$want" ] || { echo "bundle/$so present but the script's $var is empty - stale .so?"; exit 1; }
+    [ "$got" = "$want" ] || { echo "bundle/$so sha $got != script's $var $want"; exit 1; }
+  elif [ -n "$want" ]; then
+    echo "script embeds $var=$want but bundle/$so is missing"; exit 1
+  fi
+done
 grep -qE "ssid=\"$SSID\"|SSID=$SSID" "$B/iap2_bridge.sh" || { echo "ssid not embedded"; exit 1; }
 
 cat > "$B/DEPLOY.md" <<EOF
@@ -102,7 +129,8 @@ Built $(date '+%Y-%m-%d %H:%M') on the Mac.
 $( [ -s "$B/libcpaac.so" ] && echo "| libcpaac.so | $(shasum -a 256 "$B/libcpaac.so" | cut -c1-16) |" )
 $( [ -s "$B/libhudshim.so" ] && echo "| libhudshim.so | $(shasum -a 256 "$B/libhudshim.so" | cut -c1-16) |" )
 
-AP: ssid=$SSID  psk=$PSK  (from AP.txt; the script also accepts iap2_ap.txt on a USB stick)
+AP: ssid=$SSID  passphrase: ${#PSK} chars, stored in build/iap2-bridge/AP.txt (not copied here)
+(the script also accepts ssid=/psk= lines in iap2_ap.txt on a USB stick)
 
 ## Run
     ./push_bundle.sh          # pushes the files and starts 'on' DETACHED

@@ -18,12 +18,76 @@ pub enum Up {
     Start,
     Data(Vec<u8>),
     End,
+    /// End raised by the worker itself for CarPlay session `n` (AppProjection vanished); ignored if
+    /// a newer session started meanwhile. Never produced by the reader.
+    EndOf(u64),
+}
+
+/// The shim's largest record (cpaac.c TUN_MAX): a longer length is a garbled header.
+pub const TUN_MAX: usize = 1 << 20;
+
+/// `[kind][len BE]` at the start of `h` (5 bytes) as the shim writes it: Start/End carry nothing,
+/// Data at most TUN_MAX.
+fn plausible(h: &[u8]) -> bool {
+    let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
+    match h[0] {
+        1 | 3 => len == 0,
+        2 => len <= TUN_MAX,
+        _ => false,
+    }
+}
+
+/// The up-FIFO's record parser: whole records out of `acc`, the rest kept for the next read. A
+/// header that cannot be the shim's (unknown kind, implausible length) loses the bytes up to the
+/// next plausible header - one log line per garbled stretch - instead of waiting forever for a
+/// 4 GB record or throwing away the good records behind it.
+#[derive(Default)]
+pub struct Parser {
+    acc: Vec<u8>,
+    /// bytes skipped in the current garbled stretch (0 = in sync)
+    skipped: usize,
+}
+
+impl Parser {
+    pub fn push(&mut self, data: &[u8]) -> Vec<Up> {
+        self.acc.extend_from_slice(data);
+        let mut out = Vec::new();
+        let mut at = 0;
+        while self.acc.len() - at >= 5 {
+            let h = &self.acc[at..at + 5];
+            if !plausible(h) {
+                if self.skipped == 0 {
+                    let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]);
+                    crate::log!("tunnel: garbled record header (kind {}, {len} bytes) - dropping bytes up to the next plausible header", h[0]);
+                }
+                self.skipped += 1;
+                at += 1;
+                continue;
+            }
+            let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
+            if self.acc.len() - at < 5 + len {
+                break;
+            }
+            if self.skipped > 0 {
+                crate::log!("tunnel: back in sync after {} dropped byte(s)", self.skipped);
+                self.skipped = 0;
+            }
+            out.push(match self.acc[at] {
+                1 => Up::Start,
+                2 => Up::Data(self.acc[at + 5..at + 5 + len].to_vec()),
+                _ => Up::End,
+            });
+            at += 5 + len;
+        }
+        self.acc.drain(..at);
+        out
+    }
 }
 
 pub fn spawn_reader(path: &str, tx: UnboundedSender<Up>) -> std::io::Result<()> {
     let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
     std::thread::spawn(move || {
-        let mut acc: Vec<u8> = Vec::new();
+        let mut parser = Parser::default();
         let mut buf = vec![0u8; 65536];
         loop {
             let n = match f.read(&mut buf) {
@@ -34,23 +98,7 @@ pub fn spawn_reader(path: &str, tx: UnboundedSender<Up>) -> std::io::Result<()> 
                     continue;
                 }
             };
-            acc.extend_from_slice(&buf[..n]);
-            while acc.len() >= 5 {
-                let len = u32::from_be_bytes([acc[1], acc[2], acc[3], acc[4]]) as usize;
-                if acc.len() < 5 + len {
-                    break;
-                }
-                let up = match acc[0] {
-                    1 => Up::Start,
-                    2 => Up::Data(acc[5..5 + len].to_vec()),
-                    3 => Up::End,
-                    k => {
-                        crate::log!("tunnel: unknown record kind {k} ({len} bytes) - dropping the buffer");
-                        acc.clear();
-                        break;
-                    }
-                };
-                acc.drain(..5 + len);
+            for up in parser.push(&buf[..n]) {
                 if tx.send(up).is_err() {
                     return;
                 }
@@ -109,6 +157,74 @@ mod tests {
         assert_eq!(&buf, &[0, 0, 0, 5, b'h', b'e', b'l', b'l', b'o']);
         let _ = std::fs::remove_file(&up);
         let _ = std::fs::remove_file(&down);
+    }
+
+    #[test]
+    fn several_records_in_one_write_and_empty_data() {
+        let up = fifo("batch");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        spawn_reader(&up, tx).unwrap();
+        let mut w = std::fs::OpenOptions::new().read(true).write(true).open(&up).unwrap();
+        // End, Start, Data("xy") in a single write (a new session right after the old one ended)
+        w.write_all(&[3, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 2, b'x', b'y']).unwrap();
+        let got: Vec<_> = (0..3).map(|_| rx.blocking_recv().unwrap()).collect();
+        assert!(matches!(got[0], Up::End));
+        assert!(matches!(got[1], Up::Start));
+        assert!(matches!(&got[2], Up::Data(d) if d == b"xy"));
+        let _ = std::fs::remove_file(&up);
+    }
+
+    fn kinds(v: &[Up]) -> Vec<String> {
+        v.iter()
+            .map(|u| match u {
+                Up::Start => "S".to_string(),
+                Up::End => "E".to_string(),
+                Up::Data(d) => format!("D{}", String::from_utf8_lossy(d)),
+                Up::EndOf(n) => format!("X{n}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_unknown_kind_is_skipped_and_the_next_record_still_parses() {
+        let mut p = Parser::default();
+        // kind 9 garbage, then a good Data("ok") and End
+        let got = p.push(&[9, 0, 0, 0, 1, 0xEE, 2, 0, 0, 0, 2, b'o', b'k', 3, 0, 0, 0, 0]);
+        assert_eq!(kinds(&got), ["Dok", "E"]);
+        assert_eq!(p.skipped, 0, "back in sync");
+        assert!(p.acc.is_empty());
+    }
+
+    #[test]
+    fn an_implausible_length_does_not_stall_the_reader() {
+        let mut p = Parser::default();
+        // Data claiming 4 GB: before, the reader waited for it forever
+        assert!(p.push(&[2, 0xFF, 0xFF, 0xFF, 0xFF]).is_empty());
+        assert!(p.skipped > 0);
+        let got = p.push(&[1, 0, 0, 0, 0, 2, 0, 0, 0, 1, b'z']);
+        assert_eq!(kinds(&got), ["S", "Dz"]);
+        // exactly TUN_MAX is still a record (partial: kept, waiting for the rest)
+        let max = (TUN_MAX as u32).to_be_bytes();
+        assert!(p.push(&[2, max[0], max[1], max[2], max[3], 1, 2, 3]).is_empty());
+        assert_eq!(p.skipped, 0);
+        assert_eq!(p.acc.len(), 8);
+        let mut q = Parser::default();
+        let over = (TUN_MAX as u32 + 1).to_be_bytes();
+        assert!(q.push(&[2, over[0], over[1], over[2], over[3]]).is_empty());
+        assert!(q.skipped > 0, "TUN_MAX + 1 is garbled");
+    }
+
+    #[test]
+    fn a_header_split_across_reads_and_start_with_a_length_resyncs() {
+        let mut p = Parser::default();
+        assert!(p.push(&[2, 0, 0]).is_empty());
+        assert_eq!(kinds(&p.push(&[0, 1, b'q'])), ["Dq"]);
+        // Start/End never carry bytes: one that claims 7 is garbage, the End after it is not
+        assert_eq!(kinds(&p.push(&[1, 0, 0, 0, 7, 3, 0, 0, 0, 0])), ["E"]);
+        // garbage only: everything but a possible header start is dropped, nothing piles up
+        assert!(p.push(&[0xAB; 1000]).is_empty());
+        assert!(p.acc.len() < 5);
+        assert_eq!(kinds(&p.push(&[3, 0, 0, 0, 0])), ["E"]);
     }
 
     #[test]

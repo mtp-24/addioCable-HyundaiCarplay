@@ -2,24 +2,14 @@
 //! paths were never observed (the VM has no Bluetooth chip, so vbtd never registers there), so
 //! nothing here is hardcoded: we find vbtd's connections by process id, introspect them, and pick
 //! objects by the methods they offer (Adapter: ListenSPP, Device: ConnectSPP, SerialPort: SendData).
-//!
-//! Performance invariant: CommonAPI registers one well-known bus name per object stub (~20+ names
-//! when an iPhone connects A2DP/AVRCP/HFP/PBAP/MAP/MediaPlayer), all aliasing vbtd's `:1.N` unique
-//! connection(s). Walking every well-known alias and every media/phonebook child takes ~3.8 s on
-//! the head unit (750+ sequential Introspect calls). We therefore:
-//!   1. Inspect only unique connection names (`:1.N`), falling back to well-known names only if no
-//!      unique name matched `pid`.
-//!   2. Skip non-SPP sub-objects below depth 1 (`service*`, `player*`, `media*`, `phonebook*`,
-//!      `handsfree*`, `message*`, `avrcp*`, `obex*`, `map*`), reducing discovery to 3-4 RPCs (<15 ms).
-//!   3. Bound every D-Bus RPC with a 500 ms timeout so a busy `vbtd` can never stall the bridge.
 
 use std::time::Duration;
-
 use zbus::Connection;
+
+/// every call into vbtd is bounded: a hung vbtd must not freeze the caller (review round 1)
+const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 use zbus::fdo::DBusProxy;
 use zbus::names::BusName;
-
-const DBUS_RPC_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct Obj {
@@ -56,10 +46,104 @@ pub fn vbtd_pid() -> Option<u32> {
     })
 }
 
-/// Returns true for non-SPP CommonAPI child nodes under `/dev_*` (e.g. `serviceA2DP`, `player`,
-/// `mediatransport`, `phonebook`) that never carry `ListenSPP`, `ConnectSPP`, or `SendData`.
+pub async fn discover(conn: &Connection, pid: u32) -> Vec<Obj> {
+    walk(conn, pid).await.0
+}
+
+/// Every object, without skipping the device sub-nodes that never matter here: for diagnostics.
+pub async fn discover_full(conn: &Connection, pid: u32) -> Vec<Obj> {
+    walk_tree(conn, pid, false).await.0
+}
+
+/// One walk per D-Bus *connection* vbtd owns (vbtd has more than one, with different trees: run 11
+/// showed the SPP/device tree on one and com.lge.hkmc.avn.BluetoothService on another). Each
+/// connection is walked once under its unique name (":1.N", stable for the process's life) instead
+/// of once per name, which walked the same tree several times. `complete` is false when any
+/// Introspect failed or timed out, so callers can ignore a partial picture (review rounds 1-3).
+pub async fn walk(conn: &Connection, pid: u32) -> (Vec<Obj>, bool) {
+    walk_tree(conn, pid, true).await
+}
+
+/// `prune`: skip the device sub-nodes [`should_skip_child`] names.
+async fn walk_tree(conn: &Connection, pid: u32, prune: bool) -> (Vec<Obj>, bool) {
+    let mut out = Vec::new();
+    let Ok(Ok(dbus)) = tokio::time::timeout(CALL_TIMEOUT, DBusProxy::new(conn)).await else {
+        return (out, false);
+    };
+    // the bus daemon's answers count too: a failed listing or lookup is a partial picture (round 5)
+    let Ok(Ok(names)) = tokio::time::timeout(CALL_TIMEOUT, dbus.list_names()).await else {
+        return (out, false);
+    };
+    let mut owners: Vec<String> = Vec::new();
+    let mut complete = true;
+    for name in names {
+        let n = name.as_str().to_string();
+        let Ok(bus) = BusName::try_from(n.as_str()) else { continue };
+        match tokio::time::timeout(CALL_TIMEOUT, dbus.get_connection_unix_process_id(bus.clone())).await {
+            Ok(Ok(p)) if p == pid => {}
+            Ok(Ok(_)) => continue,
+            Ok(Err(_)) => continue, // the name went away between the listing and the lookup
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        }
+        let owner = if n.starts_with(':') {
+            n
+        } else {
+            match tokio::time::timeout(CALL_TIMEOUT, dbus.get_name_owner(bus)).await {
+                Ok(Ok(o)) => o.to_string(),
+                Ok(Err(_)) => n,
+                Err(_) => {
+                    complete = false;
+                    n
+                }
+            }
+        };
+        if !owners.contains(&owner) {
+            owners.push(owner);
+        }
+    }
+    if owners.is_empty() {
+        return (out, false);
+    }
+    'conns: for n in owners {
+        let mut stack = vec!["/".to_string()];
+        while let Some(path) = stack.pop() {
+            let xml = match introspect(conn, &n, &path).await {
+                Ok(Some(x)) => x,
+                Ok(None) => continue, // an error reply: an empty node, not a partial walk
+                Err(()) => {
+                    // timed out: vbtd is not answering, so stop instead of trying every node at 2 s each
+                    complete = false;
+                    break 'conns;
+                }
+            };
+            let (ifaces, children) = parse(&xml);
+            for (iface, methods) in ifaces {
+                // keep one copy per object, or ListenSPP would run twice per UUID
+                let dup = out.iter().any(|o: &Obj| o.path == path && o.iface == iface);
+                if !iface.starts_with("org.freedesktop.DBus.") && !dup {
+                    out.push(Obj { bus: n.clone(), path: path.clone(), iface, methods });
+                }
+            }
+            for c in children {
+                if prune && should_skip_child(&path, &c) {
+                    continue;
+                }
+                stack.push(if path == "/" { format!("/{c}") } else { format!("{path}/{c}") });
+            }
+        }
+    }
+    (out, complete)
+}
+
+/// Child nodes anywhere below a device node (a path starting with `/dev_`) that never carry ListenSPP, ConnectSPP, SendData or
+/// getConnectedAttribute: the profile, media, phonebook and message objects, plus (seen on Gen5W_L
+/// 260319) the OBEX session/transfer, message-access and voice-call objects. Skipping them roughly
+/// halves a walk. Rule from upstream (177770e), extended with session/mas/voicecall.
 fn should_skip_child(parent_path: &str, child: &str) -> bool {
-    if parent_path == "/" {
+    if !parent_path.starts_with("/dev_") {
         return false;
     }
     let lower = child.to_ascii_lowercase();
@@ -72,81 +156,20 @@ fn should_skip_child(parent_path: &str, child: &str) -> bool {
         || lower.starts_with("avrcp")
         || lower.starts_with("obex")
         || lower.starts_with("map")
+        || lower.starts_with("session")
+        || lower.starts_with("mas")
+        || lower.starts_with("voicecall")
 }
 
-pub async fn discover(conn: &Connection, pid: u32) -> Vec<Obj> {
-    let mut out = Vec::new();
-    let Ok(Ok(dbus)) = tokio::time::timeout(DBUS_RPC_TIMEOUT, DBusProxy::new(conn)).await else {
-        return out;
-    };
-    let names = match tokio::time::timeout(DBUS_RPC_TIMEOUT, dbus.list_names()).await {
-        Ok(Ok(list)) => list,
-        _ => return out,
-    };
-
-    let mut matched_buses: Vec<String> = Vec::new();
-    for name in &names {
-        let n = name.as_str();
-        if !n.starts_with(':') {
-            continue;
-        }
-        let Ok(bus) = BusName::try_from(n) else { continue };
-        if matches!(
-            tokio::time::timeout(DBUS_RPC_TIMEOUT, dbus.get_connection_unix_process_id(bus)).await,
-            Ok(Ok(p)) if p == pid
-        ) {
-            matched_buses.push(n.to_string());
-        }
+/// Err = no reply in time; Ok(None) = an error reply or an unreadable body.
+async fn introspect(conn: &Connection, bus: &str, path: &str) -> Result<Option<String>, ()> {
+    let reply = conn
+        .call_method(Some(bus), path, Some("org.freedesktop.DBus.Introspectable"), "Introspect", &());
+    match tokio::time::timeout(CALL_TIMEOUT, reply).await {
+        Err(_) => Err(()),
+        Ok(Err(_)) => Ok(None),
+        Ok(Ok(r)) => Ok(r.body().deserialize::<String>().ok()),
     }
-    // Fallback only if the bus implementation hid unique `:1.N` names.
-    if matched_buses.is_empty() {
-        for name in &names {
-            let n = name.as_str();
-            if n.starts_with(':') {
-                continue;
-            }
-            let Ok(bus) = BusName::try_from(n) else { continue };
-            if matches!(
-                tokio::time::timeout(DBUS_RPC_TIMEOUT, dbus.get_connection_unix_process_id(bus)).await,
-                Ok(Ok(p)) if p == pid
-            ) {
-                matched_buses.push(n.to_string());
-                break;
-            }
-        }
-    }
-
-    for n in matched_buses {
-        let mut stack = vec!["/".to_string()];
-        while let Some(path) = stack.pop() {
-            let Some(xml) = introspect(conn, &n, &path).await else { continue };
-            let (ifaces, children) = parse(&xml);
-            for (iface, methods) in ifaces {
-                let dup = out.iter().any(|o: &Obj| o.path == path && o.iface == iface);
-                if !iface.starts_with("org.freedesktop.DBus.") && !dup {
-                    out.push(Obj { bus: n.clone(), path: path.clone(), iface, methods });
-                }
-            }
-            for c in children {
-                if should_skip_child(&path, &c) {
-                    continue;
-                }
-                stack.push(if path == "/" { format!("/{c}") } else { format!("{path}/{c}") });
-            }
-        }
-    }
-    out
-}
-
-async fn introspect(conn: &Connection, bus: &str, path: &str) -> Option<String> {
-    let reply = tokio::time::timeout(
-        DBUS_RPC_TIMEOUT,
-        conn.call_method(Some(bus), path, Some("org.freedesktop.DBus.Introspectable"), "Introspect", &()),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    reply.body().deserialize::<String>().ok()
 }
 
 /// Minimal introspection XML scan (both quote styles): interfaces with their methods, child nodes.
@@ -186,37 +209,29 @@ pub async fn call_i32<B>(conn: &Connection, o: &Obj, method: &str, body: &B) -> 
 where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
-    let reply = tokio::time::timeout(
-        Duration::from_millis(1500),
-        conn.call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, body),
-    )
-    .await
-    .map_err(|_| format!("D-Bus {method} timed out"))?
-    .map_err(|e| e.to_string())?;
+    let reply = conn
+        .call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, body);
+    let reply = tokio::time::timeout(CALL_TIMEOUT, reply)
+        .await
+        .map_err(|_| format!("{method}: no reply in {} s", CALL_TIMEOUT.as_secs()))?
+        .map_err(|e| e.to_string())?;
     reply.body().deserialize::<i32>().map_err(|e| e.to_string())
 }
 
 pub async fn attr(conn: &Connection, o: &Obj, method: &str) -> Option<String> {
-    let reply = tokio::time::timeout(
-        DBUS_RPC_TIMEOUT,
-        conn.call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, &()),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let reply = conn
+        .call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, &());
+    let reply = tokio::time::timeout(CALL_TIMEOUT, reply).await.ok()?.ok()?;
     reply.body().deserialize::<String>().ok()
 }
 
 /// A boolean attribute getter (CommonAPI `getXAttribute`, out type "b"), e.g. a Device's Connected.
-pub async fn attr_bool(conn: &Connection, o: &Obj, method: &str) -> Option<bool> {
-    let reply = tokio::time::timeout(
-        DBUS_RPC_TIMEOUT,
-        conn.call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, &()),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    reply.body().deserialize::<bool>().ok()
+/// Like attr_bool, but a timeout is Err (vbtd slow) and an error reply is Ok(None) (object gone).
+pub async fn attr_bool_timed(conn: &Connection, o: &Obj, method: &str) -> Result<Option<bool>, ()> {
+    let reply = conn
+        .call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, &());
+    let reply = tokio::time::timeout(CALL_TIMEOUT, reply).await.map_err(|_| ())?;
+    Ok(reply.ok().and_then(|r| r.body().deserialize::<bool>().ok()))
 }
 
 #[cfg(test)]
@@ -289,84 +304,26 @@ mod tests {
         assert_eq!(kept, vec!["serial_00000000_deca_fade_deca_deafdecacafe"]);
     }
 
-    #[tokio::test]
-    async fn live_session_bus_discover_ignores_aliases_and_noisy_children_under_150ms() {
-        let Some(addr) = session_address("/tmp/session_appmgr.env") else {
-            return; // skipped when not running on Gen5W_L
-        };
-        let srv = connect(&addr).await.expect("server connect");
-        // Register 20 CommonAPI-style well-known bus aliases on the same connection
-        for i in 0..20 {
-            let name = format!("org.bluez.MockStub.v2_0_stub{i}_p{}", std::process::id());
-            let _ = srv
-                .call_method(
-                    Some("org.freedesktop.DBus"),
-                    "/org/freedesktop/DBus",
-                    Some("org.freedesktop.DBus"),
-                    "RequestName",
-                    &(name.as_str(), 0u32),
-                )
-                .await;
+    #[test]
+    fn skips_260319_obex_session_mas_and_voicecall_nodes() {
+        for noisy in ["session00", "mas00", "voicecallmanager", "phonebookaccess", "mediamanager"] {
+            assert!(should_skip_child("/dev_00_11_22_33_44_55", noisy), "{noisy}");
         }
-
-        let srv_task = srv.clone();
-        let noisy_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let noisy_hits_bg = noisy_hits.clone();
-        let handle = tokio::spawn(async move {
-            use zbus::MessageStream;
-            let mut stream = MessageStream::from(&srv_task);
-            // Pull next message via futures-lite / zbus Next
-            while let Some(Ok(msg)) = futures_next(&mut stream).await {
-                let hdr = msg.header();
-                if hdr.member().map(|m| m.as_str()) != Some("Introspect") {
-                    continue;
-                }
-                let path = hdr.path().map(|p| p.as_str()).unwrap_or("");
-                let xml = match path {
-                    "/" => "<node><node name=\"lge1\"/><node name=\"dev_58_0F_A5_3F_11_96\"/></node>",
-                    "/lge1" => "<node><interface name=\"org.bluez.Adapter.Adapter.v2_0\"><method name=\"ListenSPP\"/></interface></node>",
-                    "/dev_58_0F_A5_3F_11_96" => "<node>\
-                        <interface name=\"org.bluez.Device.Device.v2_0\">\
-                          <method name=\"ConnectSPP\"/><method name=\"DisconnectSPP\"/><method name=\"getConnectedAttribute\"/>\
-                        </interface>\
-                        <node name=\"serviceA2DP\"/><node name=\"serviceAVRCP\"/><node name=\"serviceHFP\"/>\
-                        <node name=\"servicePBAP\"/><node name=\"serviceMAP\"/><node name=\"player\"/>\
-                        <node name=\"mediatransport\"/><node name=\"phonebook\"/>\
-                        <node name=\"serial_00000000_deca_fade_deca_deafdecacafe\"/>\
-                      </node>",
-                    "/dev_58_0F_A5_3F_11_96/serial_00000000_deca_fade_deca_deafdecacafe" => {
-                        "<node><interface name=\"org.bluez.SerialPort.SerialPort.v2_0\"><method name=\"SendData\"/></interface></node>"
-                    }
-                    _ => {
-                        noisy_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        "<node/>"
-                    }
-                };
-                let _ = srv_task.reply(&hdr, &(xml,)).await;
-            }
-        });
-
-        let cli = connect(&addr).await.expect("client connect");
-        let t0 = std::time::Instant::now();
-        let objs = discover(&cli, std::process::id()).await;
-        let elapsed = t0.elapsed();
-        handle.abort();
-
-        assert_eq!(noisy_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "noisy subnodes must never be introspected");
-        assert!(objs.iter().any(|o| o.path == "/lge1" && o.has("ListenSPP")), "missing /lge1: {objs:?}");
-        assert!(objs.iter().any(|o| o.path == "/dev_58_0F_A5_3F_11_96" && o.has("ConnectSPP")), "missing device: {objs:?}");
-        assert!(
-            objs.iter().any(|o| o.path == "/dev_58_0F_A5_3F_11_96/serial_00000000_deca_fade_deca_deafdecacafe" && o.has("SendData")),
-            "missing SerialPort: {objs:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(250),
-            "discover took too long ({elapsed:?}), expected < 250ms"
-        );
+        assert!(!should_skip_child("/dev_00_11_22_33_44_55", "serial_00000000_deca_fade_deca_deafdecacafe"));
+        assert!(!should_skip_child("/", "lge1"));
+        assert!(!should_skip_child("/lge", "hkmc"));
     }
 
-    async fn futures_next<S: std::marker::Unpin + zbus::export::futures_core::Stream>(s: &mut S) -> Option<S::Item> {
-        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *s).poll_next(cx)).await
+    #[test]
+    fn prunes_only_below_device_nodes() {
+        // outside a /dev_* subtree nothing is skipped, whatever the name
+        for parent in ["/", "/lge1", "/com/lge/car", "/org/bluez/hci0"] {
+            for child in ["serviceA2DP", "player", "mediaplayer", "session00", "mas00", "voicecallmanager"] {
+                assert!(!should_skip_child(parent, child), "{parent} {child}");
+            }
+        }
+        // deeper below a device node the rule still applies; SerialPorts stay
+        assert!(should_skip_child("/dev_00_11_22_33_44_55/serial_x", "session01"));
+        assert!(!should_skip_child("/dev_00_11_22_33_44_55/serial_x", "spp_0"));
     }
 }

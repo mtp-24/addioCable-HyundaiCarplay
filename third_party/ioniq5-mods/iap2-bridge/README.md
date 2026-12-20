@@ -545,6 +545,9 @@ The home app logs that frame now and then; the DLT keeper (`dltkeeper`) writes t
 the stick's `iap2_extra.conf` replaces it. Every 0xA101 gets fields 26/27, the charging and
 consumption JSON models of KSubedi/ultimate-wireless-projection's Ioniq 5 77.4 kWh profile (GPL-3,
 from isaacwisdom/egmp-carplay-ev-routing + augard/evmaps). `ev=0` turns it all off.
+`fuel=` (Electric, Gasoline/Petrol, Diesel, CNG, Hybrid) sets the engine type in the identification; a
+fuel without Electric also turns EV routing off. With `ev=0` and no `fuel` set, the identification now
+lists no engine type at all (it used to say Electric).
 
 **libhudshim.so - the built-in nav's frames kept off the UART** (`hudshim/`, WORKS on the car 2026-11-30: no blink). The
 idle nav sends `4CC 08 .. <heading>` / `4E8 ff ff ff ..` through micommanager on every heading

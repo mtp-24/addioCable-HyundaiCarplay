@@ -14,6 +14,7 @@ OUT=${OUT:-$D/out}
 DLT_SONAME=${DLT_SONAME:-/rw_data/om/mm/libdlt.real.so}
 DLT_SHA=${DLT_SHA:-f40763fb5019fe36bc2f42dc3c706e690776ee0fcb199d7bb012943986f02325}
 DLT_260820_SHA=${DLT_260820_SHA:-476a413decce0430a6a81e53ec4c375ee34532d6ccbfdcb60e59aebedf4ba144}
+DLT_260319_SHA=${DLT_260319_SHA:-c761a3fdfb256554e39ae0e24d3374275d89747f6d17940dc7ad7a62c99d14da}
 ZIG=${ZIG:-zig}
 TGT=x86_64-linux-gnu.2.25
 CC="$ZIG cc -target $TGT"
@@ -65,6 +66,7 @@ cat > "$OUT/hudshim.inc" <<EOF
 HUDSHIM_SHA=$SHA
 HUDSHIM_DLT_SHA=$DLT_SHA
 HUDSHIM_DLT_260820_SHA=$DLT_260820_SHA
+HUDSHIM_DLT_260319_SHA=$DLT_260319_SHA
 HUDSHIM_REAL=$DLT_SONAME
 EOF
 echo "built $OUT/libhudshim.so ($(wc -c < "$OUT/libhudshim.so" | tr -d ' ') B, sha ${SHA:0:16})"

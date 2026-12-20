@@ -10,8 +10,11 @@ ROOT=${ROOT_PREFIX:-}
 SKIP_WIFI=${SKIP_WIFI:-0}
 VBTD_SHA_260128=55e21d077082e97f56fb113a1d3b216c0f2e63aa02fc4cd754a6593bc6cec9e0
 VBTD_SHA_260820=36276845dce4d3ff0e7236d30b6e011762f57a3333e22708b37ada248b630b16
+# 260319: Kia Sportage NQ5 (AU); same vbtd layout as 260128, its own framework build
+VBTD_SHA_260319=e3347501b573d90e533ee915268d9cbe0a00931d8063d082e427c2af3061a387
 FW_SHA_260128=e3603e6b0744cf07724cc5cc79ea01ea3d9207d7eaf37c544c7ce26536ecd7a2
 FW_SHA_260820=ac95ce65edf575d278f8d89ba4b7d054da28b623d83ccc6c745d489288fd1793
+FW_SHA_260319=a19b62aea8cb6ca08a4dfd344856676e04910028713391492e4b5d0c3e4e513f
 say() { printf '%s\n' "$*"; }
 fail() { say "FAIL: $*"; exit 1; }
 hash() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
@@ -32,7 +35,8 @@ say "framework sha256: $fh"
 case "$vh" in
 	"$VBTD_SHA_260128") FW_BUILD=260128; FW_SHA=$FW_SHA_260128 ;;
 	"$VBTD_SHA_260820") FW_BUILD=260820; FW_SHA=$FW_SHA_260820 ;;
-	*) fail "stock vbtd-51 is not a supported Gen5W_L build (expected 260128 $VBTD_SHA_260128 or 260820 $VBTD_SHA_260820)" ;;
+	"$VBTD_SHA_260319") FW_BUILD=260319; FW_SHA=$FW_SHA_260319 ;;
+	*) fail "stock vbtd-51 is not a supported Gen5W_L build (expected 260128 $VBTD_SHA_260128, 260820 $VBTD_SHA_260820 or 260319 $VBTD_SHA_260319)" ;;
 esac
 say "firmware build: Gen5W_L $FW_BUILD"
 # The bridge binds its audio shim over the framework at boot, so on a running unit this path is the

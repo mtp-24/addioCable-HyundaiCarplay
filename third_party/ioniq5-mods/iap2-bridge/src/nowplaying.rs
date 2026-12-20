@@ -13,9 +13,10 @@
 //! all stock wired iAP2Service traffic transparently.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use iap2_csm::CsmMessage;
 use iap2_csm::messages::now_playing::{NowPlayingUpdate, PlaybackStatus};
 
@@ -27,6 +28,10 @@ const FT_STATE_FINISH: u32 = 11;
 const FT_SETUP_NOWPLAYING_ARTWORK: u32 = 2;
 const MAX_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
 const TX_QUEUE_CAP: usize = 16;
+/// the queue in bytes too: 16 artworks of 2 MB each would hold 32 MB while AppProjection stalls
+const TX_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+/// an elapsed time this far from where playback should be is a seek or a restart, not a tick
+const SEEK_JUMP_MS: u64 = 3000;
 
 #[derive(Default)]
 struct MarshalBuf {
@@ -204,6 +209,8 @@ pub fn encode_artwork(buf_id: u8, data: &[u8]) -> Vec<u8> {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct NowPlayingSig {
+    /// the last elapsed time seen and when: where playback should be now (not compared)
+    pos: Option<(u32, Instant)>,
     persistent_id: Option<u64>,
     title: Option<String>,
     duration_ms: Option<u32>,
@@ -221,7 +228,20 @@ impl NowPlayingSig {
     /// Merge non-elapsed fields from `u` and return `true` iff visible metadata or playback state changed.
     /// Dropping pure `elapsed_ms` ticks (2-3 Hz from iOS) avoids hammering LG's unsynchronized
     /// `QString::operator=` inside `AppProjection` (`iAp2ConectionHandleEventNowPlayingUpdate` -> Signal 6).
+    /// A jump of the elapsed time away from where playback should be (seek, restart) is passed on.
+    #[cfg(test)]
     fn apply(&mut self, u: &NowPlayingUpdate) -> bool {
+        self.apply_at(u, Instant::now())
+    }
+
+    /// where playback should be at `now`: the last elapsed time, plus the time since while playing
+    fn expected_ms(&self, now: Instant) -> Option<u64> {
+        let (e, t) = self.pos?;
+        let run = if self.status == Some(1) { now.saturating_duration_since(t).as_millis() as u64 } else { 0 };
+        Some(u64::from(e).saturating_add(run))
+    }
+
+    fn apply_at(&mut self, u: &NowPlayingUpdate, now: Instant) -> bool {
         let mut next = self.clone();
         if let Some(mi) = &u.media_item_attributes {
             if mi.persistent_id.is_some() || mi.title.is_some() {
@@ -253,12 +273,25 @@ impl NowPlayingSig {
                 next.app_bundle_id = pb.app_bundle_id.clone();
             }
         }
-        if next == *self {
-            false
-        } else {
-            *self = next;
-            true
-        }
+        let elapsed = u.playback_attributes.as_ref().and_then(|pb| pb.elapsed_ms);
+        let expected = self.expected_ms(now);
+        // while seeking (status 3/4) the position races on purpose: its status change went out
+        let seeking = matches!(self.status, Some(3) | Some(4));
+        let jumped = !seeking
+            && matches!((elapsed, expected), (Some(e), Some(x)) if u64::from(e).abs_diff(x) > SEEK_JUMP_MS);
+        let track_changed = next.persistent_id != self.persistent_id || next.title != self.title;
+        next.pos = match elapsed {
+            Some(e) => Some((e, now)),
+            None if track_changed => None,
+            // re-anchor at a status change, so a pause stops the clock where it was
+            None => expected.map(|x| (x.min(u64::from(u32::MAX)) as u32, now)),
+        };
+        let pos = next.pos;
+        next.pos = self.pos;
+        let changed = next != *self || jumped;
+        next.pos = pos;
+        *self = next;
+        changed
     }
 }
 
@@ -268,14 +301,18 @@ pub struct Bridge {
     art_seq: Arc<Mutex<u8>>,
     sig: Arc<Mutex<NowPlayingSig>>,
     drops: Arc<AtomicU64>,
+    /// bytes in the queue and in the writer's hands
+    queued: Arc<AtomicUsize>,
 }
 
 impl Bridge {
     pub fn open(fifo_path: &str) -> Self {
+        let queued = Arc::new(AtomicUsize::new(0));
         let tx = if std::path::Path::new(fifo_path).exists() {
             match std::fs::OpenOptions::new().read(true).write(true).open(fifo_path) {
                 Ok(mut f) => {
                     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(TX_QUEUE_CAP);
+                    let q = queued.clone();
                     std::thread::spawn(move || {
                         for txn in rx {
                             let mut rec = (txn.len() as u32).to_be_bytes().to_vec();
@@ -283,6 +320,7 @@ impl Bridge {
                             if let Err(e) = f.write_all(&rec) {
                                 log!("nowplaying: fifo write error: {e}");
                             }
+                            q.fetch_sub(txn.len(), Ordering::Relaxed);
                         }
                     });
                     log!("nowplaying: OEM bridge FIFO open at {fifo_path}");
@@ -302,6 +340,7 @@ impl Bridge {
             art_seq: Arc::new(Mutex::new(0)),
             sig: Arc::new(Mutex::new(NowPlayingSig::default())),
             drops: Arc::new(AtomicU64::new(0)),
+            queued,
         }
     }
 
@@ -312,7 +351,22 @@ impl Bridge {
 
     fn enqueue(&self, txn: Vec<u8>) {
         let Some(tx) = &self.tx else { return };
-        match tx.try_send(txn) {
+        let len = txn.len();
+        // reserve the bytes first (the writer frees them after its write)
+        let held = self.queued.fetch_add(len, Ordering::Relaxed);
+        if held + len > TX_QUEUE_BYTES {
+            self.queued.fetch_sub(len, Ordering::Relaxed);
+            let n = self.drops.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n % 100 == 0 {
+                log!("nowplaying: FIFO queue holds {held} bytes, dropped {n} update(s) (AppProjection not draining)");
+            }
+            return;
+        }
+        let r = tx.try_send(txn);
+        if r.is_err() {
+            self.queued.fetch_sub(len, Ordering::Relaxed);
+        }
+        match r {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 let n = self.drops.fetch_add(1, Ordering::Relaxed) + 1;
@@ -338,7 +392,7 @@ impl Bridge {
         };
         {
             let mut sig = self.sig.lock().unwrap_or_else(|e| e.into_inner());
-            if !sig.apply(&update) {
+            if !sig.apply_at(&update, Instant::now()) {
                 return;
             }
         }
@@ -465,7 +519,7 @@ mod tests {
         assert!(sig.apply(&track1), "initial track must be forwarded");
 
         // 2-3 Hz pure elapsed_ms ticks must all be suppressed
-        for ms in [500, 1000, 1500, 2000, 45_000] {
+        for ms in [500, 1000, 1500, 2000, 4_500] {
             let tick = NowPlayingUpdate {
                 media_item_attributes: None,
                 playback_attributes: Some(PlaybackAttributes {
@@ -506,5 +560,66 @@ mod tests {
             playback_attributes: None,
         };
         assert!(sig.apply(&track2), "new track must be forwarded");
+    }
+
+    fn tick(ms: u32) -> NowPlayingUpdate {
+        NowPlayingUpdate {
+            media_item_attributes: None,
+            playback_attributes: Some(PlaybackAttributes { status: None, elapsed_ms: Some(ms), app_name: None, app_bundle_id: None }),
+        }
+    }
+
+    fn status(st: PlaybackStatus, ms: Option<u32>) -> NowPlayingUpdate {
+        NowPlayingUpdate {
+            media_item_attributes: None,
+            playback_attributes: Some(PlaybackAttributes { status: Some(st), elapsed_ms: ms, app_name: None, app_bundle_id: None }),
+        }
+    }
+
+    #[test]
+    fn a_seek_or_restart_is_forwarded_steady_ticks_are_not() {
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_millis(s);
+        let mut sig = NowPlayingSig::default();
+        assert!(sig.apply_at(&status(PlaybackStatus::Playing, Some(10_000)), at(0)));
+        // steady playback for a minute at 2 Hz: never forwarded
+        for k in 1..=120u64 {
+            assert!(!sig.apply_at(&tick(10_000 + (k * 500) as u32), at(k * 500)), "tick {k}");
+        }
+        // 70 s in: the user seeks to 2:00 (expected ~1:10)
+        assert!(sig.apply_at(&tick(120_000), at(60_500)), "seek forward forwarded");
+        assert!(!sig.apply_at(&tick(120_500), at(61_000)));
+        // restart of the track
+        assert!(sig.apply_at(&tick(0), at(61_500)), "restart forwarded");
+        // a little drift is a tick
+        assert!(!sig.apply_at(&tick(2_400), at(63_500)));
+        // paused: the clock stops, so ticks with the same position stay quiet for long
+        assert!(sig.apply_at(&status(PlaybackStatus::Paused, None), at(64_000)));
+        assert!(!sig.apply_at(&tick(2_900), at(90_000)), "paused: no expected advance");
+        // a seek while paused
+        assert!(sig.apply_at(&tick(30_000), at(91_000)));
+        // while scanning (SeekForward) the racing position is not forwarded tick by tick
+        assert!(sig.apply_at(&status(PlaybackStatus::SeekForward, Some(30_000)), at(92_000)));
+        assert!(!sig.apply_at(&tick(60_000), at(92_500)));
+        assert!(sig.apply_at(&status(PlaybackStatus::Playing, Some(90_000)), at(93_000)), "status back");
+    }
+
+    #[test]
+    fn the_queue_is_capped_in_bytes() {
+        let p = std::env::temp_dir().join(format!("iap2bt-np-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let b = Bridge::open(p.to_str().unwrap());
+        // 2 MB artworks: the item cap (16) alone would let 32 MB pile up
+        for _ in 0..10 {
+            b.on_artwork(vec![0xCD; MAX_ARTWORK_BYTES]);
+        }
+        let held = b.queued.load(Ordering::Relaxed);
+        assert!(held <= TX_QUEUE_BYTES, "{held} bytes queued");
+        assert!(held >= 3 * MAX_ARTWORK_BYTES, "the cap still lets several through ({held})");
+        assert!(b.drops.load(Ordering::Relaxed) >= 6);
+        let _ = std::fs::remove_file(&p);
     }
 }

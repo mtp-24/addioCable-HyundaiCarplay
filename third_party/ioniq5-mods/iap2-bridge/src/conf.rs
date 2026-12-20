@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use livi_helper_stack::vehicle::Fuels;
+
 pub const IAP_SERVER_UUID: &str = "00000000-DECA-FADE-DECA-DEAFDECACAFF";
 pub const IAP_CLIENT_UUID: &str = "00000000-DECA-FADE-DECA-DEAFDECACAFE";
 pub const CARPLAY_UUID: &str = "EC884348-CD41-40A2-9727-575D50BF1FD3";
@@ -53,8 +55,17 @@ pub struct Conf {
     pub hud_profile: String,
     /// flag file touched while CarPlay guides, for libhudshim.so in micommanager; empty = none
     pub hud_own: String,
-    /// Apple Maps EV routing (ev.rs): plugs in the identification + battery status; `ev=0` = off
+    /// Apple Maps EV routing (ev.rs): plugs in the identification + battery status; `ev=0` = off.
+    /// A `fuel` without Electric turns it off too (EV routing on a diesel makes no sense).
     pub ev: bool,
+    /// `fuel=` the engine type(s) for the identification (Electric, Gasoline/Petrol, Diesel, CNG,
+    /// Hybrid = Gasoline + Electric; comma list allowed); None = unset or not understood, and then
+    /// main.rs reports Electric with `ev=1` (upstream's Ioniq default) and no engine with `ev=0`
+    pub fuel: Option<Fuels>,
+    /// the `fuel=` value as written, for the log
+    pub fuel_raw: String,
+    /// the names in `fuel=` that were not understood (skipped; main.rs logs them)
+    pub fuel_ignored: Vec<String>,
     /// a fixed battery charge in % and range in km for the phone, instead of the car's own
     pub ev_soc: Option<f64>,
     pub ev_range: Option<u16>,
@@ -101,6 +112,9 @@ impl Conf {
             .filter_map(|p| p.trim().parse().ok())
             .collect();
 
+        let fuel_raw = get("fuel", "").trim().to_string();
+        let (fuel, fuel_ignored) = parse_fuel(&fuel_raw);
+
         Ok(Conf {
             ssid: get("ssid", "Ioniq5-CarPlay"),
             passphrase: get("passphrase", "change-me-carplay"),
@@ -138,7 +152,10 @@ impl Conf {
             hud_tty: get("hud_tty", "/dev/ttyS1"),
             hud_profile: get("hud_profile", "auto"),
             hud_own: get("hud_own", "/run/om_hud_own"),
-            ev: get("ev", "1") != "0",
+            ev: get("ev", "1") != "0" && fuel.is_none_or(|f| f.electric),
+            fuel,
+            fuel_raw,
+            fuel_ignored,
             ev_soc: match get("ev_soc", "").trim() {
                 "" => None,
                 s => Some(s.parse().ok().filter(|p| (0.0..=100.0).contains(p)).ok_or("bad ev_soc")?),
@@ -183,6 +200,33 @@ pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
     v.try_into().ok()
 }
 
+/// `fuel=` names, case-insensitive; unknown names are skipped (and returned, for the log), and
+/// nothing known gives None
+pub fn parse_fuel(s: &str) -> (Option<Fuels>, Vec<String>) {
+    let mut f = Fuels::default();
+    let mut any = false;
+    let mut ignored = Vec::new();
+    for raw in s.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        match raw.to_ascii_lowercase().as_str() {
+            "electric" | "ev" | "bev" => f.electric = true,
+            "gasoline" | "gas" | "petrol" => f.gasoline = true,
+            "diesel" => f.diesel = true,
+            "cng" => f.cng = true,
+            // LIVI's hybrid is electric next to a fuel (vehicle.rs Fuels::hybrid)
+            "hybrid" | "hev" | "phev" => {
+                f.gasoline = true;
+                f.electric = true;
+            }
+            _ => {
+                ignored.push(raw.to_string());
+                continue;
+            }
+        }
+        any = true;
+    }
+    (any.then_some(f), ignored)
+}
+
 fn parse_num(s: &str) -> Option<u32> {
     match s.strip_prefix("0x") {
         Some(h) => u32::from_str_radix(h, 16).ok(),
@@ -218,11 +262,59 @@ mod tests {
     }
 
     #[test]
+    fn last_value_wins_and_extra_conf_overrides() {
+        // write_conf output, then the boot connect lines, then extra.conf appended last
+        let c = load("connect_after_bt=3\nconnect_early=30\n# --- iap2 extra.conf ---\nconnect_after_bt=1\nconnect_early=20,60\n").unwrap();
+        assert_eq!(c.connect_after_bt, Some(1));
+        assert_eq!(c.connect_early, vec![20, 60]);
+    }
+
+    #[test]
+    fn empty_connect_after_bt_means_off() {
+        assert_eq!(load("connect_after_bt=\n").unwrap().connect_after_bt, None);
+    }
+
+    #[test]
+    fn hud_tty_default_and_off() {
+        assert_eq!(load("").unwrap().hud_tty, "/dev/ttyS1");
+        assert_eq!(load("hud_tty=\n").unwrap().hud_tty, "", "an empty hud_tty turns the cluster output off");
+    }
+
+    #[test]
+    fn comments_blank_lines_and_spaces_are_ignored() {
+        let c = load("\n# connect_after_bt=9\n   connect_after_bt = 2  \n\n").unwrap();
+        assert_eq!(c.connect_after_bt, Some(2));
+    }
+
+    #[test]
     fn ev_settings_parse() {
         let c = load("").unwrap();
         assert!(c.ev && c.ev_soc.is_none() && c.ev_range.is_none() && c.ev_soc_file == "/rw_data/om/ev-soc");
         let c = load("ev=0\nev_soc=56\nev_range=250\n").unwrap();
         assert!(!c.ev && c.ev_soc == Some(56.0) && c.ev_range == Some(250));
         assert!(load("ev_soc=101\n").is_err());
+    }
+
+    #[test]
+    fn fuel_parses_and_gates_ev() {
+        use livi_helper_stack::vehicle::Fuels;
+        let c = load("").unwrap();
+        assert!(c.fuel.is_none() && c.ev, "upstream default: no fuel key, EV routing on");
+        let c = load("fuel=Diesel\n").unwrap();
+        assert_eq!(c.fuel, Some(Fuels { diesel: true, ..Default::default() }));
+        assert!(!c.ev, "a non-electric fuel turns EV routing off even with the default ev=1");
+        let c = load("fuel=hybrid\nev=0\n").unwrap();
+        assert_eq!(c.fuel, Some(Fuels { gasoline: true, electric: true, ..Default::default() }));
+        assert!(!c.ev);
+        let c = load("fuel= Electric \n").unwrap();
+        assert!(c.ev && c.fuel == Some(Fuels { electric: true, ..Default::default() }));
+        let (f, ignored) = super::parse_fuel("Petrol, nonsense");
+        assert_eq!(f, Some(Fuels { gasoline: true, ..Default::default() }));
+        assert_eq!(ignored, ["nonsense"], "an unknown name is reported even next to a known one");
+        let c = load("fuel=Diesel,Stem\n").unwrap();
+        assert!(c.fuel.is_some() && c.fuel_ignored == ["Stem"]);
+        let c = load("fuel=steam\n").unwrap();
+        assert!(c.fuel.is_none() && c.fuel_raw == "steam" && c.fuel_ignored == ["steam"] && c.ev, "not understood = unset");
+        assert!(load("fuel=\n").unwrap().fuel.is_none());
     }
 }

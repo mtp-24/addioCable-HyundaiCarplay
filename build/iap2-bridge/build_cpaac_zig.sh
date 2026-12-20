@@ -44,7 +44,7 @@ rm -rf "$OBJ"
 mkdir -p "$OBJ"
 JOBS=${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}
 
-OPUS_SRCS=$(python3 - "$OPUS" <<'PYEOF'
+OPUS_SRCS=$(python3 -I - "$OPUS" <<'PYEOF'
 import os, re, sys
 root = sys.argv[1]
 wanted = {"CELT_SOURCES", "SILK_SOURCES", "SILK_SOURCES_FLOAT", "OPUS_SOURCES", "OPUS_SOURCES_FLOAT"}

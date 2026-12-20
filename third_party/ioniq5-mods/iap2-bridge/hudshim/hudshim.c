@@ -14,7 +14,7 @@
  * file fresh (touched every second while it guides), frames for the nav's own CAN ids are left
  * out. Anything that does not parse as whole frames is written untouched. In every other process
  * that loads it during that window it only passes write() on.
- * Log: /rw_data/om/hud-shim.log (the first UART writes in hex, then what was left out). */
+ * Log: /run/iap2bt/hud-shim.log (the first UART writes in hex, then what was left out). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -74,13 +74,9 @@ static const uint16_t NAV_TP[] = {
 static int st_path(const char *p, struct stat *st) { return (int)syscall(SYS_stat, p, st); }
 static int st_fd(int fd, struct stat *st) { return (int)syscall(SYS_fstat, fd, st); }
 
+/* real_write is resolved once in the constructor, in every process (no dlsym inside write()) */
 static ssize_t raw_write(int fd, const void *b, size_t n) {
     write_fn fn = __atomic_load_n(&real_write, __ATOMIC_ACQUIRE);
-    if (!fn) {
-        fn = (write_fn)dlsym(RTLD_NEXT, "write");
-        if (fn)
-            __atomic_store_n(&real_write, fn, __ATOMIC_RELEASE);
-    }
     if (fn)
         return fn(fd, b, n);
     return syscall(SYS_write, fd, b, n);
@@ -96,8 +92,8 @@ static void lg(const char *fmt, ...) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     struct tm tm;
-    localtime_r(&ts.tv_sec, &tm);
-    int n = snprintf(b, sizeof b, "[%02d:%02d:%02d] ", tm.tm_hour, tm.tm_min, tm.tm_sec);
+    gmtime_r(&ts.tv_sec, &tm); /* UTC: no time zone file or lock inside write() */
+    int n = snprintf(b, sizeof b, "[%02d:%02d:%02dZ] ", tm.tm_hour, tm.tm_min, tm.tm_sec);
     va_list ap;
     va_start(ap, fmt);
     n += vsnprintf(b + n, sizeof b - n - 1, fmt, ap);
@@ -117,6 +113,9 @@ static void hexlog(const char *what, const uint8_t *b, size_t n) {
 }
 
 __attribute__((constructor)) static void init(void) {
+    write_fn fn = (write_fn)dlsym(RTLD_NEXT, "write");
+    if (fn)
+        __atomic_store_n(&real_write, fn, __ATOMIC_RELEASE);
     char exe[256];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (n <= 0)
@@ -167,91 +166,121 @@ static int nav_frame(const uint8_t *f, size_t len) {
     return 0;
 }
 
-/* whole frames AA <cat> <op> <n> <n bytes> <xor of all before>: their count, 0 if b is not that */
-static size_t frames(const uint8_t *b, size_t n, size_t *ends, size_t max) {
-    size_t i = 0, k = 0;
-    while (i < n) {
-        if (k == max || n - i < 5 || b[i] != 0xAA)
-            return 0;
-        size_t len = (size_t)b[i + 3] + 5;
-        if (len > n - i)
-            return 0;
-        uint8_t x = 0;
-        for (size_t j = i; j < i + len - 1; j++)
-            x ^= b[j];
-        if (x != b[i + len - 1])
-            return 0;
-        i += len;
-        ends[k++] = i;
-    }
-    return k;
+/* length of the whole frame AA <cat> <op> <n> <n bytes> <xor of all before> at b, 0 if none */
+static size_t frame_len(const uint8_t *b, size_t n) {
+    if (n < 5 || b[0] != 0xAA)
+        return 0;
+    size_t len = (size_t)b[3] + 5;
+    if (len > n)
+        return 0;
+    uint8_t x = 0;
+    for (size_t j = 0; j < len - 1; j++)
+        x ^= b[j];
+    return x == b[len - 1] ? len : 0;
 }
 
-static ssize_t write_all(int fd, const uint8_t *b, size_t n) {
-    size_t done = 0;
-    while (done < n) {
-        ssize_t w = raw_write(fd, b + done, n - done);
-        if (w < 0 && errno == EINTR)
-            continue;
-        if (w <= 0)
-            return -1;
-        done += (size_t)w;
-    }
-    return 0;
+/* b is nothing but whole frames (and at most MAX_BUF bytes) */
+static int whole_frames(const uint8_t *b, size_t n) {
+    if (n == 0 || n > MAX_BUF)
+        return 0;
+    for (size_t i = 0, len; i < n; i += len)
+        if (!(len = frame_len(b + i, n - i)))
+            return 0;
+    return 1;
 }
 
 /* the filter itself, also used by the desk test: returns the bytes to write in out (*out_n) */
 EXPORT int hudshim_filter(const uint8_t *b, size_t n, int own, uint8_t *out, size_t *out_n) {
-    size_t ends[MAX_BUF / 5];
-    size_t k = n <= MAX_BUF ? frames(b, n, ends, sizeof ends / sizeof *ends) : 0;
-    if (!k)
+    if (!whole_frames(b, n))
         return -1;
-    size_t start = 0, o = 0;
+    size_t o = 0;
     int left_out = 0;
-    for (size_t i = 0; i < k; i++) {
-        size_t len = ends[i] - start;
-        if (own && nav_frame(b + start, len)) {
+    for (size_t i = 0, len; i < n; i += len) {
+        len = frame_len(b + i, n - i);
+        if (own && nav_frame(b + i, len)) {
             left_out++;
         } else {
-            memcpy(out + o, b + start, len);
+            memcpy(out + o, b + i, len);
             o += len;
         }
-        start = ends[i];
     }
     *out_n = o;
     return left_out;
 }
 
-EXPORT ssize_t write(int fd, const void *buf, size_t n) {
-    const uint8_t *b = buf;
-    if (!active || n < 5)
-        return raw_write(fd, buf, n);
-    struct stat st;
-    if (st_fd(fd, &st) != 0 || !S_ISCHR(st.st_mode) || st.st_rdev != tty_rdev)
-        return raw_write(fd, buf, n);
+/* Writes the kept frames out (out_n bytes of out, filtered from b/n). Returns n when all went out;
+ * after a partial write, the exact input position reached: frames left out count as covered once
+ * every kept frame before them is out, and a kept frame cut short counts the bytes of it already
+ * sent - the caller's retry then resumes mid-frame, does not parse as whole frames and is passed on
+ * verbatim, which completes the frame. With nothing written and no leading frame left out: -1 with
+ * the write's own errno, or 0 if it returned 0. */
+static ssize_t write_kept(int fd, const uint8_t *b, size_t n, const uint8_t *out, size_t out_n) {
+    size_t done = 0;
+    ssize_t w = 0;
+    int err = 0;
+    while (done < out_n) {
+        w = raw_write(fd, out + done, out_n - done);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0) {
+            if (w < 0)
+                err = errno;
+            break;
+        }
+        done += (size_t)w;
+    }
+    if (done >= out_n)
+        return (ssize_t)n;
+    /* walk the input: o = out bytes the frames so far take */
+    size_t covered = 0, o = 0;
+    for (size_t i = 0, len; i < n; i += len) {
+        len = frame_len(b + i, n - i);
+        if (nav_frame(b + i, len)) {
+            covered = i + len;
+            continue;
+        }
+        if (o + len > done) {
+            covered = i + (done - o);
+            break;
+        }
+        o += len;
+        covered = i + len;
+    }
+    if (covered)
+        return (ssize_t)covered;
+    if (w < 0) {
+        errno = err;
+        return -1;
+    }
+    return 0;
+}
+
+/* everything past write()'s cheap checks: kept out of write() so its own frame stays small */
+static __attribute__((noinline)) ssize_t uart_write(int fd, const uint8_t *b, size_t n) {
+    /* the flag checks and the log must not leave their errno behind a successful write */
+    int saved_errno = errno;
     if (__atomic_load_n(&shown, __ATOMIC_RELAXED) < SHOW_WRITES &&
         __atomic_fetch_add(&shown, 1u, __ATOMIC_RELAXED) < SHOW_WRITES)
         hexlog("uart write", b, n);
-    uint8_t out[MAX_BUF];
-    size_t out_n = 0;
-    int left_out = hudshim_filter(b, n, 0, out, &out_n);
-    if (left_out < 0) {
+    if (!whole_frames(b, n)) {
         if (__atomic_load_n(&unparsed, __ATOMIC_RELAXED) < 10 &&
             __atomic_fetch_add(&unparsed, 1u, __ATOMIC_RELAXED) < 10)
             hexlog("not whole micom frames, written as is:", b, n);
-        return raw_write(fd, buf, n);
+        errno = saved_errno;
+        return raw_write(fd, b, n);
     }
     /* any nav frame at all? only then look at the flag */
-    size_t ends[MAX_BUF / 5], k = frames(b, n, ends, sizeof ends / sizeof *ends), start = 0;
     const uint8_t *first_nav = NULL;
-    for (size_t i = 0; i < k; start = ends[i++]) {
-        if (nav_frame(b + start, ends[i] - start)) {
-            first_nav = b + start;
+    for (size_t i = 0, len; i < n; i += len) {
+        len = frame_len(b + i, n - i);
+        if (nav_frame(b + i, len)) {
+            first_nav = b + i;
             break;
         }
     }
+    errno = saved_errno;
     if (!first_nav)
-        return raw_write(fd, buf, n);
+        return raw_write(fd, b, n);
     int own = owned();
     unsigned prev_own = __atomic_exchange_n(&owned_now, (unsigned)own, __ATOMIC_ACQ_REL);
     if (own != (int)prev_own) {
@@ -260,9 +289,12 @@ EXPORT ssize_t write(int fd, const void *buf, size_t n) {
     }
     if (!own) {
         __atomic_add_fetch(&passed, 1ul, __ATOMIC_RELAXED);
-        return raw_write(fd, buf, n);
+        errno = saved_errno;
+        return raw_write(fd, b, n);
     }
-    left_out = hudshim_filter(b, n, 1, out, &out_n);
+    uint8_t out[MAX_BUF];
+    size_t out_n = 0;
+    int left_out = hudshim_filter(b, n, 1, out, &out_n);
     if (__atomic_fetch_add(&dropped, 1ul, __ATOMIC_RELAXED) < 20)
         lg("left out %d nav frame(s) of 0x%02x%02x (%zu bytes written of %zu)",
            left_out, first_nav[4], first_nav[5], out_n, n);
@@ -274,7 +306,18 @@ EXPORT ssize_t write(int fd, const void *buf, size_t n) {
         unsigned long p_total = __atomic_load_n(&passed, __ATOMIC_RELAXED);
         lg("%lu nav write(s) left out so far, %lu passed while CarPlay was not guiding", d_total, p_total);
     }
-    if (out_n && write_all(fd, out, out_n) < 0)
-        return -1;
-    return (ssize_t)n;
+    errno = saved_errno;
+    ssize_t r = write_kept(fd, b, n, out, out_n);
+    if (r >= 0)
+        errno = saved_errno; /* an EINTR retried inside write_kept is not the caller's business */
+    return r;
+}
+
+EXPORT ssize_t write(int fd, const void *buf, size_t n) {
+    if (!active || n < 5)
+        return raw_write(fd, buf, n);
+    struct stat st;
+    if (st_fd(fd, &st) != 0 || !S_ISCHR(st.st_mode) || st.st_rdev != tty_rdev)
+        return raw_write(fd, buf, n);
+    return uart_write(fd, buf, n);
 }

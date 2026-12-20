@@ -13,8 +13,8 @@
 #   disable-ap     remove autostart -> reboot to stock (home Wi-Fi + SSH)
 #   enable-ap      enable autostart + reset trial -> reboot to wireless CarPlay AP
 #   collect        copy logs + system diagnostics to collected/ and diag/ (no reboot)
-#   collect-keep   same as collect, stays armed across inserts
-#   flight-box     persistent crash/disconnect blackbox: dumps past + live logs to flight-logs/ & keeps watcher running (no reboot)
+#   collect-keep   same as collect, stays armed across inserts (runs once per boot)
+#   flight-box     persistent crash/disconnect blackbox: dumps past + live logs to flight-logs/ & keeps watcher running (no reboot; once per boot)
 #   flight-off     stop and remove the in-drive flight recorder watcher (no reboot)
 #   finalize       reset audio config to compiled defaults, re-arm autostart, dump state
 #   diag-on/off    enable/disable heavy DLT/channel/shim diagnostics (off by default)
@@ -50,9 +50,146 @@ reboot_hu() {
 	"$BB" sync 2>/dev/null || sync
 	/sbin/reboot 2>/dev/null || systemctl reboot 2>/dev/null || reboot
 }
+# copy a library that a running process may have mapped (mm/libdlt.real.so, mm/libhudshim.so):
+# never rewrite it in place (truncating a mapped file can crash micommanager); same content -> keep it
+stage_lib() {
+	_s=$(sha256sum "$1" 2>/dev/null | awk '{print $1}')
+	_d=$(sha256sum "$2" 2>/dev/null | awk '{print $1}')
+	[ -n "$_s" ] && [ "$_s" = "$_d" ] && return 0
+	cp "$1" "$2.new" 2>/dev/null && mv -f "$2.new" "$2" && return 0
+	rm -f "$2.new"; return 1
+}
 open_smack() {
 	chmod 666 "$1" 2>/dev/null
 	chsmack -a '*' "$1" 2>/dev/null
+}
+# / is read-only in normal operation: every branch that remounts it rw (rw_root) puts it back with
+# ro_root, also on failure exits. ro_root only restores ro when rw_root found / read-only.
+root_is_ro() { awk '$2=="/"{o=$4} END{print o}' /proc/mounts 2>/dev/null | grep -qE '(^|,)ro(,|$)'; }
+rw_root() {
+	ROOT_WAS_RO=0; root_is_ro && ROOT_WAS_RO=1
+	mount -o remount,rw / 2>/dev/null
+}
+ro_root() {
+	[ "${ROOT_WAS_RO:-0}" = 1 ] || return 0
+	"$BB" sync 2>/dev/null || sync
+	mount -o remount,ro / 2>/dev/null || log "warning: mount -o remount,ro / failed (/ stays rw until reboot)"
+}
+# kill a pid read from a pid file only if it is still the process we started ($2 = cmdline substring):
+# a stale pid file after a reboot can name an unrelated process
+kill_pidfile() {
+	for _p in $(cat "$1" 2>/dev/null); do
+		case "$_p" in ''|*[!0-9]*) continue ;; esac
+		case "$(tr '\0' ' ' 2>/dev/null < "/proc/$_p/cmdline")" in
+			*"$2"*) kill "$_p" 2>/dev/null ;;
+		esac
+	done
+}
+# ---- Wi-Fi secret redaction (same block in usb-control/payload.sh and scripts/flight_collect.sh) ----
+# Two passes over every line, in awk (busybox: no perl):
+#  1. by value: every real passphrase found on the unit (redact_secrets) is replaced as a fixed
+#     string wherever it appears (index/substr - safe for any character)
+#  2. by key, case-insensitive, anywhere on the line (xtrace "+ ", timestamps, "; " lists, "#psk=",
+#     Rust Debug `passphrase: "x"`, JSON "passphrase":"x", `PSK = x`, XML <psk>x</psk>, wpa_cli
+#     `psk "x"`, `wpa_passphrase SSID pass`): keys psk / pass / password / passphrase, alone or
+#     after a `name_` prefix (ap_psk, wpa_psk, wifi_password, sae_password, OWNER_PASS ...)
+#     -> value <hidden>. compass=, WPA-PSK and "passphrase 24 chars" are left alone.
+# The real secrets, one per line (>= 8 chars, quotes stripped, $references skipped) -> stdout.
+redact_secrets() {
+	{
+		for _f in /rw_data/om/iap2/*.conf /rw_data/om/iap2/b/*.conf /run/iap2bt/*.conf /run/iap2bt/*wpa_ap.conf \
+		          /etc/wpa_supplicant/*.conf /rw_data/om/iap2/iap2_ap.txt "${usb_root:-${USB:-/nonexistent}}/iap2_ap.txt" /media/usb*/iap2_ap.txt /media/usb/*/iap2_ap.txt; do
+			[ -f "$_f" ] || continue
+			sed -n -e 's/^[[:space:]]*passphrase[[:space:]]*=//p' -e 's/^[[:space:]]*psk[[:space:]]*=//p' \
+			       -e 's/^[[:space:]]*wpa_psk[[:space:]]*=//p' -e 's/^[[:space:]]*wpa_passphrase[[:space:]]*=//p' \
+			       -e 's/^[[:space:]]*sae_password[[:space:]]*=//p' "$_f" 2>/dev/null
+		done
+		for _f in /rw_data/om/iap2/iap2_bridge.sh /etc/owner/*; do
+			[ -f "$_f" ] || continue
+			sed -n -e 's/^SSID=[^;]*; PSK=\(.*\)$/\1/p' -e 's/.*[{;][[:space:]]*AP_PSK=\([^;]*\);.*/\1/p' \
+			       -e 's/^[[:space:]]*\(export[[:space:]]*\)\{0,1\}[A-Za-z_]*PSK[A-Za-z_]*=\(.*\)$/\2/p' \
+			       -e 's/^[[:space:]]*\(export[[:space:]]*\)\{0,1\}[A-Za-z_]*PASS[A-Za-z_]*=\(.*\)$/\2/p' "$_f" 2>/dev/null
+		done
+	} | tr -d '\r' | awk '{
+		v = $0; sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
+		q = substr(v, 1, 1)
+		if (q == "\"" || q == "\047") { e = index(substr(v, 2), q); v = (e ? substr(v, 2, e - 1) : substr(v, 2)) }
+		else sub(/[ \t]+#.*$/, "", v)          # a comment needs blank space before the #
+		if (length(v) >= 8 && substr(v, 1, 1) != "$" && !seen[v]++) print v
+	}'
+}
+# stdin -> stdout; REDACT_SECRETS = file from redact_secrets (optional)
+redact() {
+	awk -v SF="${REDACT_SECRETS:-}" '
+	function red(R, P,   o, lo, st, ln, m) {
+		o = ""; lo = ""
+		while (match(LC, R)) {
+			st = RSTART; ln = RLENGTH; m = substr(LC, st, ln); match(m, P)
+			o = o substr(L, 1, st - 1 + RLENGTH) "<hidden>"; lo = lo substr(LC, 1, st - 1 + RLENGTH) "<hidden>"
+			L = substr(L, st + ln); LC = substr(LC, st + ln)
+		}
+		L = o L; LC = lo LC
+	}
+	BEGIN {
+		n = 0
+		if (SF != "") while ((getline s < SF) > 0) if (s != "") sec[++n] = s
+		B = "(^|[^a-z0-9_])"
+		K = "([a-z0-9_]*_)?(psk|pass(word|phrase)?)"
+		Q = "(\"[^\"]*\"|\047[^\047]*\047)"
+		S = "\"?[ \t]*[=:][ \t]*"
+		V = "(" Q "|[^ \t;}\"\047,)<]+)"
+		W = B "wpa_passphrase[ \t]+(" Q "|[^ \t]+)[ \t]+"
+	}
+	{
+		L = $0
+		for (i = 1; i <= n; i++) {
+			s = sec[i]; o = ""
+			while ((j = index(L, s)) > 0) { o = o substr(L, 1, j - 1) "<hidden>"; L = substr(L, j + length(s)) }
+			L = o L
+		}
+		LC = tolower(L)
+		red(W "[^ \t]+", W)                    # wpa_passphrase <ssid> <passphrase>
+		red(B K S V, B K S)                    # key=value, key: value, "key":"value"
+		red(B K "[ \t]+" Q, B K "[ \t]+")      # wpa_cli: psk "value"
+		red("<" K ">[^<]+", "<" K ">")         # <psk>value</psk>
+		print L
+	}'
+}
+# rewrite every text file under $1 (a file or a directory) through redact. Known binaries are
+# skipped; other files with a NUL byte in the first 4 KB are skipped too, except text logs/configs
+# (*.log *.txt *.out *.conf), which are redacted with the NULs stripped. A file that cannot be
+# rewritten is deleted.
+redact_tree() {
+	_sf=/tmp/.redact-secrets.$$
+	( umask 077; redact_secrets > "$_sf" ) 2>/dev/null
+	find "$1" -type f 2>/dev/null | while IFS= read -r _f; do
+		case "$_f" in *.pcap|*.so|*.so.*|*.bin|*.gz|*.tgz|*.tar|*.red) continue ;; esac
+		_a=$(head -c 4096 "$_f" 2>/dev/null | wc -c); _b=$(head -c 4096 "$_f" 2>/dev/null | tr -d '\000' | wc -c)
+		if [ "$_a" != "$_b" ]; then
+			case "$_f" in *.log|*.txt|*.out|*.conf) ;; *) continue ;; esac
+		fi
+		if tr -d '\000' < "$_f" 2>/dev/null | REDACT_SECRETS=$_sf redact > "$_f.red" 2>/dev/null; then
+			if cmp -s "$_f" "$_f.red"; then rm -f "$_f.red"; else mv -f "$_f.red" "$_f" 2>/dev/null || rm -f "$_f" "$_f.red"; fi
+		else rm -f "$_f" "$_f.red"; fi
+	done
+	rm -f "$_sf"
+}
+# ---- end of redaction block ----
+# once per insert: markers that stay on the stick (collect-keep, flight-box) would otherwise re-run
+# on every listener pass (~10 s under usb2root). The stamp is keyed on the stick's mount (the
+# mount id from /proc/self/mountinfo - a new one for every mount - plus device and inode of
+# payload.sh), so re-inserting the stick runs them again; /run is tmpfs, so stamps clear at reboot.
+stick_id() {
+	_mid=$(awk -v p="$usb_root" '{ m = $5; if (m == "/") m = ""
+		if (index(p "/", m "/") == 1 && length(m) >= l) { l = length(m); id = $1 } } END { print id }' /proc/self/mountinfo 2>/dev/null)
+	_ino=$(stat -c '%d-%i' "$usb_root/payload.sh" 2>/dev/null || ls -id "$usb_root/payload.sh" 2>/dev/null | awk '{print $1}')
+	echo "${_mid:-0}-${_ino:-0}" | tr -c 'A-Za-z0-9_\n-' '_'
+}
+once_per_boot() {
+	_st=/run/iap2bt/payload-once.$1.$(stick_id)
+	[ -f "$_st" ] && return 1
+	mkdir -p /run/iap2bt 2>/dev/null; rm -f "/run/iap2bt/payload-once.$1".* 2>/dev/null; : > "$_st" 2>/dev/null
+	return 0
 }
 
 log "=== control start usb_root=[$usb_root] bb=[$BB]"
@@ -64,12 +201,29 @@ for _um in "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll] "$usb_root"/[Uu][Nn]
 	[ -f "$_um" ] && { UNINST_MARK="$_um"; break; }
 done
 if [ -n "$UNINST_MARK" ]; then
-	mount -o remount,rw / 2>/dev/null || true
+	if ! rw_root; then
+		# the boot units under /etc cannot be deleted on a read-only /; removing the bundle would
+		# leave them pointing at a missing script. Only the start flags go (on /rw_data, no remount
+		# needed): both units then do nothing at boot. The marker stays for a retry.
+		rm -f /rw_data/om/iap2/autostart /rw_data/om/iap2/once
+		echo "addioCable uninstall FAILED at $(date 2>/dev/null): could not remount / read-write - autostart removed (wireless CarPlay stays off from the next boot), boot units and bundle still installed; reinsert the stick to retry." > "$usb_root/UNINSTALL-FAILED.txt" 2>/dev/null
+		log "uninstall: FAILED - mount -o remount,rw / failed; autostart/once removed (units inert), units + bundle kept (UNINSTALL-FAILED.txt), marker kept"
+		exit 1
+	fi
+	rm -f "$usb_root/UNINSTALL-FAILED.txt" 2>/dev/null
 	rm -f /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service
 	rm -f /etc/systemd/system/om-iap2-boot.service
 	rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service
 	rm -f /etc/systemd/system/om-hudshim-early.service
 	systemctl daemon-reload 2>/dev/null || true
+	if [ -e /etc/systemd/system/om-iap2-boot.service ] || [ -e /etc/systemd/system/om-hudshim-early.service ]; then
+		rm -f /rw_data/om/iap2/autostart /rw_data/om/iap2/once
+		echo "addioCable uninstall FAILED at $(date 2>/dev/null): the boot units under /etc/systemd/system could not be removed; reinsert the stick to retry." > "$usb_root/UNINSTALL-FAILED.txt" 2>/dev/null
+		log "uninstall: FAILED - boot units still present after rm (read-only /?); bundle left in place, marker kept"
+		ro_root
+		exit 1
+	fi
+	ro_root
 	umount -l /app/lib/libCarPlayAppFramework.so 2>/dev/null || true
 	umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
 	rm -rf /rw_data/om/iap2 /rw_data/om/a /rw_data/om/b /rw_data/om/mm /rw_data/om/audio /rw_data/om/history /rw_data/om/flight-last-session
@@ -89,15 +243,18 @@ fi
 
 # ---- Flight recorder blackbox (persistent across inserts, zero reboot) ----------------------
 if [ -f "$usb_root/flight-off" ]; then
-	for p in $(cat /run/iap2bt/flightwatch.pid /run/iap2bt/flightwatch-dbus.pid 2>/dev/null); do kill "$p" 2>/dev/null; done
-	rm -f /run/iap2bt/flightwatch.pid /run/iap2bt/flightwatch-dbus.pid /rw_data/om/iap2/flight_watch.sh "$usb_root/flight-box"
+	kill_pidfile /run/iap2bt/flightwatch.pid flight_watch
+	kill_pidfile /run/iap2bt/flightwatch-dbus.pid dbus-monitor
+	rm -f /run/iap2bt/flightwatch.pid /run/iap2bt/flightwatch-dbus.pid /rw_data/om/iap2/flight_watch.sh "$usb_root/flight-box" /run/iap2bt/payload-once.flight-box.*
 	mv "$usb_root/flight-off" "$usb_root/flight-off.done" 2>/dev/null
 	log "flight-off: flight recorder watcher stopped and removed (no reboot)"
 	exit 0
 fi
 
 if [ -f "$usb_root/flight-box" ]; then
-	if [ -f "$usb_root/scripts/flight_watch.sh" ] && [ -d /rw_data/om/iap2 ]; then
+	# the marker stays on the stick: refresh, (re)start and snapshot once per boot, not every pass
+	_fb_first=0; once_per_boot flight-box && _fb_first=1
+	if [ "$_fb_first" -eq 1 ] && [ -f "$usb_root/scripts/flight_watch.sh" ] && [ -d /rw_data/om/iap2 ]; then
 		_fw_changed=0
 		if ! cmp -s "$usb_root/scripts/flight_watch.sh" /rw_data/om/iap2/flight_watch.sh 2>/dev/null; then
 			_fw_changed=1
@@ -122,7 +279,9 @@ if [ -f "$usb_root/flight-box" ]; then
 			rm -f /tmp/fb.sum
 		fi
 		fwp=$(cat /run/iap2bt/flightwatch.pid 2>/dev/null)
-		if [ "$_fw_changed" -eq 1 ] || [ -z "$fwp" ] || ! kill -0 "$fwp" 2>/dev/null; then
+		_fw_alive=0
+		case "$fwp" in ''|*[!0-9]*) ;; *) case "$(tr '\0' ' ' 2>/dev/null < "/proc/$fwp/cmdline")" in *flight_watch*) _fw_alive=1 ;; esac ;; esac
+		if [ "$_fw_changed" -eq 1 ] || [ "$_fw_alive" -eq 0 ]; then
 			if command -v setsid >/dev/null 2>&1; then
 				setsid sh /rw_data/om/iap2/flight_watch.sh < /dev/null > /dev/null 2>&1 &
 			else
@@ -132,7 +291,7 @@ if [ -f "$usb_root/flight-box" ]; then
 			log "flight-box: live watcher active (pid $(cat /run/iap2bt/flightwatch.pid 2>/dev/null || echo '?'))"
 		fi
 	fi
-	if [ -f "$usb_root/scripts/flight_collect.sh" ]; then
+	if [ "$_fb_first" -eq 1 ] && [ -f "$usb_root/scripts/flight_collect.sh" ]; then
 		snap=$(sh "$usb_root/scripts/flight_collect.sh" "$usb_root" 2>/dev/null)
 		log "flight-box: snapshot saved -> ${snap:-flight-logs} (stays armed, no reboot)"
 	fi
@@ -223,7 +382,11 @@ if [ -f "$usb_root/pull-libs" ]; then
 fi
 
 # ---- Log & diagnostics collection (no reboot) ----------------------------------------------
-if [ -f "$usb_root/collect" ] || [ -f "$usb_root/collect-keep" ]; then
+_collect=0
+if [ -f "$usb_root/collect" ]; then _collect=1
+elif [ -f "$usb_root/collect-keep" ] && once_per_boot collect-keep; then _collect=1
+fi
+if [ "$_collect" -eq 1 ]; then
 	if [ -d "$usb_root/collected" ]; then
 		rm -rf "$usb_root/collected-prev"
 		mv "$usb_root/collected" "$usb_root/collected-prev"
@@ -273,8 +436,9 @@ if [ -f "$usb_root/collect" ] || [ -f "$usb_root/collect-keep" ]; then
 		echo "== wifi ch_switch =="; dmesg 2>/dev/null | grep -iE 'ch_switch|WLC_E_|deauth|disassoc|AP/GO' | tail -30
 		echo "== hostapd chanspec =="; grep -aE 'chanspec|obss|glitch|badplcp|knoise' /rw_data/om/iap2-ap.log 2>/dev/null | tail -20
 	} > "$usb_root/diag/system.txt" 2>&1
+	redact_tree "$usb_root/collected"; redact_tree "$usb_root/diag"
 	if [ -f "$usb_root/collect-keep" ]; then
-		log "collect done (collect-keep stays armed for the next insert)"
+		log "collect done (collect-keep stays armed: runs once per boot)"
 	else
 		mv "$usb_root/collect" "$usb_root/collect.done" 2>/dev/null
 		log "collect done (no reboot)"
@@ -378,8 +542,10 @@ if [ -f "$usb_root/finalize" ]; then
 		echo "== unit"; ls -l /etc/systemd/system/om-iap2-boot.service /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service 2>&1
 		echo "== enabled"; systemctl is-enabled om-iap2-boot.service 2>&1
 		echo "== autostart / trial"; ls -l /rw_data/om/iap2/autostart /rw_data/om/iap2/boot.trial 2>&1; echo -n "trial="; cat /rw_data/om/iap2/boot.trial 2>&1
-		echo "== config"; for f in /rw_data/om/iap2/*.conf; do [ -f "$f" ] && { echo "-- $f"; cat "$f"; }; done 2>&1
+		# iap2bt.conf / boot*.conf carry the hotspot passphrase: masked before it reaches the stick
+		echo "== config"; for f in /rw_data/om/iap2/*.conf /rw_data/om/iap2/b/*.conf; do [ -f "$f" ] && { echo "-- $f"; redact < "$f"; }; done 2>&1
 	} > "$O/state.txt" 2>&1
+	redact_tree "$O"
 	rm -f /rw_data/om/iap2/smooth.conf /rw_data/om/iap2/delay.conf
 	: > /rw_data/om/iap2/autostart
 	echo 0 > /rw_data/om/iap2/boot.trial
@@ -478,6 +644,18 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 		open_smack "/rw_data/om/iap2/$f"
 		log "installed $f"
 	done
+	# hotspot credentials (install.sh writes psk= to iap2_ap.txt; a default release ships none):
+	# keep an owner-only copy on the unit so the hotspot does not depend on the stick staying in
+	if [ -f "$usb_root/iap2_ap.txt" ] && grep -q '^psk=..' "$usb_root/iap2_ap.txt" 2>/dev/null; then
+		if ( umask 077; tr -d '\r' < "$usb_root/iap2_ap.txt" > /rw_data/om/iap2/iap2_ap.txt.new ) && \
+		   chmod 600 /rw_data/om/iap2/iap2_ap.txt.new && mv -f /rw_data/om/iap2/iap2_ap.txt.new /rw_data/om/iap2/iap2_ap.txt; then
+			chsmack -a '_' /rw_data/om/iap2/iap2_ap.txt 2>/dev/null || true
+			log "installed iap2_ap.txt (hotspot credentials, owner-only copy)"
+		else
+			rm -f /rw_data/om/iap2/iap2_ap.txt.new
+			log "deploy: warning - could not store iap2_ap.txt on the unit (keep the stick in for the first boot)"
+		fi
+	fi
 	if [ -f "$usb_root/sniff-on" ]; then : > /rw_data/om/iap2/sniff; open_smack /rw_data/om/iap2/sniff; rm -f /rw_data/om/iap2/nosniff; mv "$usb_root/sniff-on" "$usb_root/sniff-on.done"; log "sniff-on with deploy"; fi
 	if [ -f "$usb_root/sniff-off" ]; then rm -f /rw_data/om/iap2/sniff; : > /rw_data/om/iap2/nosniff; open_smack /rw_data/om/iap2/nosniff; mv "$usb_root/sniff-off" "$usb_root/sniff-off.done"; log "sniff-off with deploy"; fi
 	if [ -f "$usb_root/wiredboot" ]; then : > /rw_data/om/iap2/wiredboot; open_smack /rw_data/om/iap2/wiredboot; mv "$usb_root/wiredboot" "$usb_root/wiredboot.done" 2>/dev/null; log "wiredboot flag set (deploy)"; fi
@@ -493,13 +671,14 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 		log "hudshim-on with deploy"
 	fi
 	if [ -f "$usb_root/iap2/om-iap2-boot.service" ]; then
-		if ! mount -o remount,rw / 2>/dev/null; then
+		if ! rw_root; then
 			log "deploy: warning - mount -o remount,rw / failed"
 		fi
 		if ! mkdir -p /etc/systemd/system/multi-user.target.wants || \
 		   ! cp "$usb_root/iap2/om-iap2-boot.service" /etc/systemd/system/om-iap2-boot.service || \
 		   ! ln -sf ../om-iap2-boot.service /etc/systemd/system/multi-user.target.wants/om-iap2-boot.service; then
 			log "deploy: FAILED installing om-iap2-boot.service - aborting"
+			ro_root
 			exit 1
 		fi
 		chsmack -a '_' /etc/systemd/system/om-iap2-boot.service 2>/dev/null || true
@@ -508,8 +687,8 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 		rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service /etc/systemd/system/om-hudshim-early.service
 		if [ ! -f /rw_data/om/iap2/nohudshim ] && [ -f "$usb_root/iap2/om-hudshim-early.service" ] && [ -f /rw_data/om/iap2/libhudshim.so ]; then
 			grep -q ' /usr/lib/libdlt.so.2.17.0 ' /proc/mounts 2>/dev/null && umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
-			if mkdir -p /rw_data/om/mm && cp /usr/lib/libdlt.so.2.17.0 /rw_data/om/mm/libdlt.real.so && \
-			   cp /rw_data/om/iap2/libhudshim.so /rw_data/om/mm/libhudshim.so && \
+			if mkdir -p /rw_data/om/mm && stage_lib /usr/lib/libdlt.so.2.17.0 /rw_data/om/mm/libdlt.real.so && \
+			   stage_lib /rw_data/om/iap2/libhudshim.so /rw_data/om/mm/libhudshim.so && \
 			   cp "$usb_root/iap2/om-hudshim-early.service" /etc/systemd/system/om-hudshim-early.service && \
 			   ln -sf ../om-hudshim-early.service /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service; then
 				chmod 755 /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so
@@ -525,8 +704,10 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 		systemctl daemon-reload 2>/dev/null || true
 		if ! : > /rw_data/om/iap2/autostart || ! echo 0 > /rw_data/om/iap2/boot.trial; then
 			log "deploy: FAILED writing autostart/boot.trial - aborting"
+			ro_root
 			exit 1
 		fi
+		ro_root
 		chsmack -a '_' /rw_data/om/iap2/autostart /rw_data/om/iap2/boot.trial 2>/dev/null || true
 		log "boot unit installed + autostart on (trial 0)"
 	fi
@@ -542,9 +723,10 @@ if [ -f "$usb_root/hudshim-off" ]; then
 	mkdir -p /rw_data/om/iap2 /run/iap2bt
 	: > /rw_data/om/iap2/nohudshim; open_smack /rw_data/om/iap2/nohudshim
 	: > /run/iap2bt/hudshim.off; open_smack /run/iap2bt/hudshim.off
-	mount -o remount,rw / 2>/dev/null || true
+	rw_root || log "hudshim-off: warning - mount -o remount,rw / failed"
 	rm -f /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service /etc/systemd/system/om-hudshim-early.service
 	systemctl daemon-reload 2>/dev/null || true
+	ro_root
 	mv "$usb_root/hudshim-off" "$usb_root/hudshim-off.done" 2>/dev/null
 	log "hudshim-off: live pass-through active + om-hudshim-early.service removed (stock micommanager from next boot, no reboot)"
 	exit 0
@@ -557,16 +739,17 @@ if [ -f "$usb_root/hudshim-on" ]; then
 	chsmack -a '_' /rw_data/om/iap2/hudshim.trial 2>/dev/null || true
 	if [ -f "$usb_root/iap2/om-hudshim-early.service" ] && [ -f /rw_data/om/iap2/libhudshim.so ]; then
 		grep -q ' /usr/lib/libdlt.so.2.17.0 ' /proc/mounts 2>/dev/null && umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
-		mount -o remount,rw / 2>/dev/null || true
+		rw_root || log "hudshim-on: warning - mount -o remount,rw / failed"
 		if mkdir -p /rw_data/om/mm /etc/systemd/system/multi-user.target.wants && \
-		   cp /usr/lib/libdlt.so.2.17.0 /rw_data/om/mm/libdlt.real.so && \
-		   cp /rw_data/om/iap2/libhudshim.so /rw_data/om/mm/libhudshim.so && \
+		   stage_lib /usr/lib/libdlt.so.2.17.0 /rw_data/om/mm/libdlt.real.so && \
+		   stage_lib /rw_data/om/iap2/libhudshim.so /rw_data/om/mm/libhudshim.so && \
 		   cp "$usb_root/iap2/om-hudshim-early.service" /etc/systemd/system/om-hudshim-early.service && \
 		   ln -sf ../om-hudshim-early.service /etc/systemd/system/multi-user.target.wants/om-hudshim-early.service; then
 			chmod 755 /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so
 			chsmack -a '_' /rw_data/om/mm /rw_data/om/mm/libdlt.real.so /rw_data/om/mm/libhudshim.so /etc/systemd/system/om-hudshim-early.service 2>/dev/null || true
 			systemctl daemon-reload 2>/dev/null || true
 		fi
+		ro_root
 	fi
 	mv "$usb_root/hudshim-on" "$usb_root/hudshim-on.done" 2>/dev/null
 	log "hudshim-on: om-hudshim-early.service armed - rebooting to load before micommanager"

@@ -9,6 +9,14 @@ gcc -shared -fPIC -O2 -Wall -Wextra -fvisibility=hidden -Wl,-soname,libhudshim_h
   -o "$W/libhudshim_host.so" "$D/hudshim.c" -ldl
 gcc -O2 -Wall -o "$W/micommanager_userspace" "$D/test/fake_mm.c" -L"$W" -Wl,--no-as-needed -lhudshim_host -Wl,-rpath,"$W"
 readelf -dW "$W/micommanager_userspace" | grep NEEDED | head -1 | grep -q libhudshim_host || { echo "FAIL shim not first"; exit 1; }
+# partial writes: a fake write() after the shim records the bytes and fails on demand
+mkdir -p "$W/p"
+gcc -shared -fPIC -O2 -Wall -Wextra -Wl,-soname,libfakew.so -o "$W/libfakew.so" "$D/test/fake_write.c"
+gcc -O2 -Wall -Wextra -o "$W/p/micommanager_userspace" "$D/test/partial.c" -L"$W" -Wl,--no-as-needed \
+  -lhudshim_host -lfakew -Wl,-rpath,"$W"
+python3 -I -c 'import os,sys,tty; m,s=os.openpty(); tty.setraw(s); os.symlink(os.ttyname(s), sys.argv[1]+"/tty"); os.set_inheritable(m,True); os.set_inheritable(s,True); r=os.spawnv(os.P_WAIT, sys.argv[1]+"/p/micommanager_userspace", ["mm", sys.argv[1]+"/tty", sys.argv[1]+"/flag"]); os.unlink(sys.argv[1]+"/tty"); sys.exit(r)' "$W" \
+  || { echo "FAIL partial-write cases"; exit 1; }
+rm -f "$W/flag" "$W/shim.log"
 python3 -I - "$W" <<'PY'
 import os, sys, subprocess, tty, time, select
 w = sys.argv[1]
