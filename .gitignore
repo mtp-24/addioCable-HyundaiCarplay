@@ -45,3 +45,6 @@ core.*
 
 # the head-unit bench lives in the private repo LocalPaperAI/ioniq6-hu
 harness/
+
+# Owner menu staging (patched copies of the car's own QML: never commit)
+build/owner-menu/out/

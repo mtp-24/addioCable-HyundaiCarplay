@@ -111,9 +111,10 @@ mark(){   # mark RUNNING|DONE|FAILED "text"
   sync 2>/dev/null
 }
 # and a pop-up on the screen with the same line (the Owner menu buttons and Run from USB show no progress)
-popup(){ [ -f "$OM/om_popup.sh" ] || return 0
-  case "$1 $2" in DONE*NOT*|DONE*DOWN*) t="Wireless CarPlay $MODE - check the log";; DONE*) t="Wireless CarPlay $MODE - done";; *) t="Wireless CarPlay $MODE - FAILED";; esac
-  OM_POPUP_WAIT=10 sh "$OM/om_popup.sh" "$t" "$2 - Owner > Logs: iap2-bridge-$MODE.log" 12000 >/dev/null 2>&1; }
+popup(){ _pu=$OM/om_popup.sh; [ -f "$_pu" ] || _pu=$OM/menu/om_popup.sh; [ -f "$_pu" ] || return 0
+  _pw="Wireless CarPlay $MODE"; case "$MODE" in menu-*) _pw="Owner menu ${MODE#menu-}" ;; esac
+  case "$1 $2" in DONE*NOT*|DONE*DOWN*) t="$_pw - check the log";; DONE*) t="$_pw - done";; *) t="$_pw - FAILED";; esac
+  OM_POPUP_WAIT=10 sh "$_pu" "$t" "$2 - Owner > Logs: iap2-bridge-$MODE.log" 12000 >/dev/null 2>&1; }
 finish(){ copy_usb; mark "$1" "$2"; echo "RESULT: $1 $2"; popup "$1" "$2"; [ "$1" = DONE ] && exit 0; exit 1; }
 sha(){
   # files on the read-only /app partition cannot change during a run: hash each once (the 14 MB vbtd)
@@ -1589,7 +1590,7 @@ MODE=on
 case "$(basename "$0")" in *uninstall*) MODE=uninstall ;; *off*) MODE=off ;; *status*) MODE=status ;; *wired*) MODE=wired ;; esac
 [ -n "${1:-}" ] && MODE=$1
 LOG=$OM/iap2-bridge-$MODE.log     # one log per mode, so `off` never overwrites the status capture
-case "$MODE" in apkeeper|dltkeeper|chanmon|boot|bootrun|crashwatch|uninstall|hudshimearly|hudshimwait) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
+case "$MODE" in apkeeper|dltkeeper|chanmon|boot|bootrun|crashwatch|uninstall|hudshimearly|hudshimwait|menu-boot|menu-bind) ;; *) mark RUNNING "mode $MODE - wait for $NAME.DONE before the next step" ;; esac
 
 # extra iap2bt settings for the runtime config (persistent or stick), e.g. hud_tty=/dev/ttyS1
 append_extra_boot(){
@@ -1745,6 +1746,237 @@ bt_ui_unbind(){
   done
 }
 
+# ---- Owner menu (opt-in; third_party/ioniq5-mods/owner-menu/port-260319, PORT-260319.md) ----
+# Everything lives in $MENU (/rw_data/om/menu, put there by menu_install.sh); nothing is written
+# to the system partition. menu-on bakes a per-install token into the staged home-screen QML and
+# bind-mounts it over the stock files (bind only - /app is never written; the stock files are only
+# copied to $MENU/orig for reference), then starts om_svc (127.0.0.1 only). The bookkeeping lives in
+# $MRUN (tmpfs), so it can never outlive the binds. At boot the flag $MENU/enabled re-applies it in a
+# background process started apart from the CarPlay early part: it never delays the boot unit, and
+# its bind step is bounded (menu_bounded) and logged to $MENU/log/menu.log.
+MENU=$OM/menu; MRUN=/run/om-menu; MENU_PM=/proc/mounts
+MENU_HOME_EXE=/app/bin/AppHomeScreen; MENU_TRIAL=$OM/menu/boot.trial; MENU_TRIAL_MAX=3; MENU_PROC=/proc; MENU_PASSWD=/etc/passwd
+# menu.log: one time-stamped line; past 128 KB only its last half is kept (like om_lib's mlog)
+menu_log(){
+  mkdir -p "$MENU/log" 2>/dev/null
+  echo "[$(date '+%m-%d %H:%M:%S' 2>/dev/null)${UP:+ up $(cut -d' ' -f1 /proc/uptime)}] $*" >> "$MENU/log/menu.log" 2>/dev/null
+  _mz=$(wc -c < "$MENU/log/menu.log" 2>/dev/null)
+  case "$_mz" in ''|*[!0-9]*) ;; *) [ "$_mz" -gt 131072 ] && tail -c 65536 "$MENU/log/menu.log" > "$MENU/log/menu.log.n" 2>/dev/null && mv -f "$MENU/log/menu.log.n" "$MENU/log/menu.log" ;; esac
+  return 0
+}
+menu_enabled(){ [ -f "$MENU/enabled" ]; }
+menu_installed(){ [ -f "$MENU/targets.txt" ] && [ -f "$MENU/om_svc.sh" ] && [ -d "$MENU/qml" ]; }
+# menu_bounded <seconds> <cmd...>: run it, kill it if it is still running after <seconds>
+menu_bounded(){
+  _ms=$1; shift
+  "$@" < /dev/null > /dev/null 2>&1 &
+  _mp=$!
+  ( _mi=0; while [ "$_mi" -lt $((_ms * 4)) ]; do kill -0 "$_mp" 2>/dev/null || exit 0; sleep 0.25; _mi=$((_mi + 1)); done
+    kill -9 "$_mp" 2>/dev/null ) > /dev/null 2>&1 &
+  _mw=$!
+  wait "$_mp"; _mrc=$?
+  kill "$_mw" 2>/dev/null; wait "$_mw" 2>/dev/null
+  return $_mrc
+}
+# the home screen's pid, found by its executable (/proc/<pid>/exe), not by name
+menu_home_pid(){
+  for _d in /proc/[0-9]*; do
+    [ "$(readlink "$_d/exe" 2>/dev/null)" = "$MENU_HOME_EXE" ] && { echo "${_d#/proc/}"; return 0; }
+  done
+  return 1
+}
+# menu_proc_age <pid>: seconds since that process started (/proc/<pid>/stat starttime, CLK_TCK);
+# nothing printed when it cannot be read
+menu_proc_age(){
+  _st=$(sed 's/.*) //' "$MENU_PROC/$1/stat" 2>/dev/null | awk '{ print $20 }')
+  _up=$(cut -d' ' -f1 "$MENU_PROC/uptime" 2>/dev/null); _up=${_up%%.*}
+  _hz=$(getconf CLK_TCK 2>/dev/null); case "$_hz" in ''|0|*[!0-9]*) _hz=100 ;; esac
+  case "$_st" in ''|*[!0-9]*) return 1 ;; esac
+  case "$_up" in ''|*[!0-9]*) return 1 ;; esac
+  echo $(( _up - _st / _hz ))
+}
+# the stick switch: a file om-menu-off in the root of any mounted stick = stock home screen while it is in
+menu_stick_off(){ for _m in $(usb_mounts); do [ -e "$_m/om-menu-off" ] && return 0; done; return 1; }
+# the boot trial: +1 (durably, BEFORE the bind) for every boot that binds while the home screen is not
+# yet running; back to 0 when the bound home screen asks om_svc for /state with the token (proof that
+# it loaded). MENU_TRIAL_MAX (3) boots in a row without that: the menu turns itself off (enabled
+# removed) - a broken home screen is not bound again. An empty or garbled count reads as the limit.
+menu_trial_read(){
+  _tv=$(cat "$MENU_TRIAL" 2>/dev/null)
+  case "$_tv" in ''|*[!0-9]*) echo "$MENU_TRIAL_MAX" ;; *) int_or "$_tv" "$MENU_TRIAL_MAX" ;; esac
+}
+menu_trial_gate(){
+  _tn=$(menu_trial_read)
+  if [ "$_tn" -ge "$MENU_TRIAL_MAX" ]; then
+    rm -f "$MENU/enabled"
+    menu_log "#################################################################################"
+    menu_log "BOOT TRIAL: $_tn boots bound without the home screen answering (or an unreadable count) -"
+    menu_log "the Owner menu is now OFF (enabled removed). Turn it back on with: iap2_bridge.sh menu-on"
+    menu_log "#################################################################################"
+    echo "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null) Owner menu turned off by the boot trial (count $_tn of $MENU_TRIAL_MAX) - see menu/log/menu.log; menu-on to retry" >> "$OM/menu-disabled.log" 2>/dev/null
+    return 1
+  fi
+  return 0
+}
+menu_trial_bump(){ durable_set "$MENU_TRIAL" $(( $(menu_trial_read) + 1 )); }
+# CarPlay's start at boot is armed and its bootrun still runs: bootfix (connman Wi-Fi) waits for it
+menu_bootrun_busy(){
+  [ -f "$OM/iap2/autostart" ] || [ -f "$OM/iap2/once" ] || return 1
+  _bp=$(cat "$R/bootrun.pid" 2>/dev/null)
+  case "$_bp" in ''|*[!0-9]*) return 1 ;; esac
+  case "$(tr '\0' ' ' 2>/dev/null < "/proc/$_bp/cmdline")" in *iap2_bridge.sh*bootrun*) return 0 ;; esac
+  return 1
+}
+# the per-install token: 32 hex digits from the unit's own /dev/urandom, $MENU/token mode 0600
+menu_token(){
+  _t=""; read -r _t 2>/dev/null < "$MENU/token"
+  case "$_t" in *[!0-9a-f]*|'') ;; ????????????????????????????????) echo "$_t"; return 0 ;; esac
+  _t=$(head -c 16 /dev/urandom 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+  case "$_t" in ????????????????????????????????) ;; *) menu_log "token: /dev/urandom read failed"; return 1 ;; esac
+  printf '%s\n' "$_t" | psk_write "$MENU/token" || { menu_log "token: could not write $MENU/token"; return 1; }
+  menu_log "token: new per-install token generated"
+  echo "$_t"
+}
+# targets.txt lines "<target>|<name>|<sha256>", each checked: a target under /app/share/AppHomeScreen
+# ending in .qml, a plain file name, a 64-hex sha
+menu_targets(){
+  tr -d '\r' < "$MENU/targets.txt" 2>/dev/null | while IFS='|' read -r _tg _nm _sh; do
+    case "$_tg" in /app/share/AppHomeScreen/*.qml) ;; *) continue ;; esac
+    case "$_tg" in *..*|*[!A-Za-z0-9._/-]*) continue ;; esac
+    case "$_nm" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
+    case "$_sh" in *[!0-9a-f]*) continue ;; ????????????????????????????????????????????????????????????????) ;; *) continue ;; esac
+    echo "$_tg|$_nm|$_sh"
+  done
+}
+# the uid AppHomeScreen runs as (root on 260319): its QML copies are 0600 for root, else 0644
+menu_home_uid(){
+  _hp=$(menu_home_pid)
+  if [ -n "$_hp" ]; then _hu=$(awk '/^Uid:/{print $2}' "/proc/$_hp/status" 2>/dev/null)
+    case "$_hu" in ''|*[!0-9]*) ;; *) echo "$_hu" > "$MENU/home_uid" 2>/dev/null; echo "$_hu"; return 0 ;; esac
+  fi
+  _hu=""; read -r _hu 2>/dev/null < "$MENU/home_uid"
+  case "$_hu" in ''|*[!0-9]*) echo 0 ;; *) echo "$_hu" ;; esac
+}
+# bake: $MENU/qml/<name> (placeholder) -> $MENU/live/<name> (token in). All or nothing: one file that
+# fails its checks fails the bake (the files only work as a set)
+menu_bake(){
+  _tok=$(menu_token) || return 1
+  mkdir -p "$MENU/live" 2>/dev/null; chmod 700 "$MENU/live" 2>/dev/null
+  [ "$(menu_home_uid)" = 0 ] && _mode=600 || _mode=644
+  [ "$_mode" = 644 ] && chmod 755 "$MENU/live" 2>/dev/null
+  _nb=0; _nt=0
+  for _l in $(menu_targets); do
+    _nt=$((_nt + 1))
+    _nm=$(echo "$_l" | cut -d'|' -f2); _src="$MENU/qml/$_nm"; _dst="$MENU/live/$_nm"
+    rm -f "$_dst"
+    [ -s "$_src" ] || { menu_log "bake: $_nm missing in $MENU/qml"; continue; }
+    _np=$(grep -c '@OM_TOKEN@' "$_src")
+    ( umask 077; sed "s/@OM_TOKEN@/$_tok/" "$_src" > "$_dst.new" ) 2>/dev/null
+    if [ ! -s "$_dst.new" ] || grep -q '@OM_TOKEN@' "$_dst.new" || { [ "$_np" -gt 0 ] && ! grep -q "$_tok" "$_dst.new"; } \
+       || [ "$(tr -cd '{' < "$_dst.new" | wc -c)" != "$(tr -cd '}' < "$_dst.new" | wc -c)" ]; then
+      rm -f "$_dst.new"; menu_log "bake: $_nm failed the checks - not used"; continue
+    fi
+    chmod "$_mode" "$_dst.new"; chsmack -a '_' "$_dst.new" 2>/dev/null
+    mv -f "$_dst.new" "$_dst" && _nb=$((_nb + 1))
+  done
+  menu_log "bake: $_nb of $_nt file(s) ready in $MENU/live (mode $_mode)"
+  [ "$_nt" -gt 0 ] && [ "$_nb" -eq "$_nt" ]
+}
+# bind the whole set or nothing. Pass 1 checks every target (on this unit, the 260319 stock file by
+# sha256, not bound by anyone, a baked copy); one failure binds nothing. Pass 2 records each target
+# in $MRUN/bound BEFORE its mount and undoes every bind made so far if one mount fails.
+menu_bind(){
+  mkdir -p "$MRUN" "$MENU/orig" 2>/dev/null
+  if [ -s "$MRUN/bound" ]; then menu_log "bind: already bound (unbind first)"; return 1; fi
+  _nt=0; _bad=0
+  for _l in $(menu_targets); do
+    _nt=$((_nt + 1))
+    _tg=${_l%%|*}; _r=${_l#*|}; _nm=${_r%%|*}; _sh=${_r#*|}
+    if [ ! -f "$_tg" ]; then menu_log "bind check: $_tg not on this unit"; _bad=1
+    elif grep -q " $_tg " "$MENU_PM" 2>/dev/null; then menu_log "bind check: $_tg is already bound by something else"; _bad=1
+    elif [ "$(sha "$_tg")" != "$_sh" ]; then menu_log "bind check: $_tg differs from the 260319 stock file"; _bad=1
+    elif [ ! -s "$MENU/live/$_nm" ]; then menu_log "bind check: no baked copy for $_nm"; _bad=1
+    fi
+  done
+  [ "$_nt" -gt 0 ] || { menu_log "bind: no valid targets in targets.txt - nothing bound"; return 1; }
+  [ "$_bad" -eq 0 ] || { menu_log "bind: the set is not complete - NOTHING bound (stock home screen)"; return 1; }
+  _nb=0
+  for _l in $(menu_targets); do
+    _tg=${_l%%|*}; _r=${_l#*|}; _nm=${_r%%|*}
+    [ -f "$MENU/orig/$_nm" ] || cp "$_tg" "$MENU/orig/$_nm" 2>/dev/null
+    echo "$_tg" >> "$MRUN/bound"
+    if mount --bind "$MENU/live/$_nm" "$_tg" 2>>"$MENU/log/menu.log"; then _nb=$((_nb + 1))
+    else
+      grep -vx "$_tg" "$MRUN/bound" > "$MRUN/bound.n" 2>/dev/null; mv -f "$MRUN/bound.n" "$MRUN/bound"
+      menu_log "bind: mount --bind FAILED on $_tg - undoing the $_nb bind(s) made so far"
+      menu_unbind; return 1
+    fi
+  done
+  menu_log "bind: all $_nb file(s) bound"
+  return 0
+}
+# undo only our own binds (the ones in $MRUN/bound), then forget them
+menu_unbind(){
+  _nu=0
+  # reverse bind order: the home screen file (bound last) goes back to stock first
+  for _tg in $(sed '1!G;h;$!d' "$MRUN/bound" 2>/dev/null); do
+    case "$_tg" in /app/share/AppHomeScreen/*.qml) ;; *) continue ;; esac
+    while grep -q " $_tg " "$MENU_PM" 2>/dev/null; do umount "$_tg" 2>/dev/null || umount -l "$_tg" 2>/dev/null || break; done
+    _nu=$((_nu + 1))
+  done
+  rm -f "$MRUN/bound"
+  menu_log "unbind: $_nu file(s) back to stock"
+  return 0
+}
+menu_svc(){ [ -f "$MENU/om_svc.sh" ] || return 0; menu_bounded 8 sh "$MENU/om_svc.sh" "$1"; }
+# kill AppHomeScreen so the launcher restarts it with the (un)bound files. A new pid must appear
+# within MENU_HOME_WAIT (20) s; if none does, every bind is undone (the next start is stock) - rc 1
+menu_restart_home(){
+  _op=$(menu_home_pid)
+  [ -n "$_op" ] || { menu_log "home screen not running - nothing to restart"; return 0; }
+  kill "$_op" 2>/dev/null
+  _i=0; while [ "$_i" -lt "${MENU_HOME_WAIT:-20}" ]; do sleep 1; _np=$(menu_home_pid)
+    [ -n "$_np" ] && [ "$_np" != "$_op" ] && { menu_log "home screen restarted (pid $_np)"; return 0; }; _i=$((_i + 1)); done
+  menu_log "WARN the home screen did not come back within ${MENU_HOME_WAIT:-20} s - all binds undone"
+  menu_unbind
+  return 1
+}
+# everything of the menu stopped and unbound (menu-off, uninstall); its files stay. With `restart`
+# the home screen is restarted when something was bound, so it shows the stock menu at once.
+# `keep` (an om-menu-off stick found late at boot: stock home screen while the stick is in) leaves
+# `enabled` alone and only stops dropbear (no Wi-Fi restore) and the helper, unbinds and restarts
+menu_teardown(){
+  _mtb=0; [ -s "$MRUN/bound" ] && _mtb=1
+  if [ "${1:-}" = keep ]; then
+    [ -f "$MENU/om_ssh.sh" ] && menu_bounded 15 sh "$MENU/om_ssh.sh" stop-dropbear
+    menu_svc stop
+    menu_unbind
+    [ "$_mtb" = 1 ] && menu_restart_home
+    return 0
+  fi
+  rm -f "$MENU/enabled"
+  [ -f "$MENU/om_canlog.sh" ] && menu_bounded 15 sh "$MENU/om_canlog.sh" off
+  [ -f "$MENU/om_ssh.sh" ] && menu_bounded 15 sh "$MENU/om_ssh.sh" stop
+  menu_svc stop
+  menu_unbind
+  [ "${1:-}" = restart ] && [ "$_mtb" = 1 ] && menu_restart_home
+  return 0
+}
+# root's authorized_keys goes only when it is byte-identical to the menu's SSH key (om_ssh stop does
+# the same; this covers a missing om_ssh.sh at uninstall)
+menu_key_remove(){
+  _rh=$(awk -F: '$1=="root"{print $6}' "$MENU_PASSWD" 2>/dev/null); _rk="${_rh:-/home/root}/.ssh/authorized_keys"
+  [ -f "$_rk" ] && [ -s "$MENU/ssh/authorized_keys" ] && cmp -s "$_rk" "$MENU/ssh/authorized_keys" && rm -f "$_rk" && menu_log "uninstall: our key removed from $_rk"
+  return 0
+}
+# menu_boot_hook: from `boot`, apart from the CarPlay path - one background process, no waiting
+menu_boot_hook(){
+  menu_enabled || return 0
+  setsid sh "$0" menu-boot < /dev/null > /dev/null 2>&1 &
+  menu_log "boot: owner menu re-applied in the background (pid $!)"
+  return 0
+}
+
 rotate_boot_history(){
   mkdir -p "$OM/history" 2>/dev/null
   if [ -s "$BLOG" ] || [ -s "$BOOTLOG" ] || [ -s "$APLOG" ]; then
@@ -1831,6 +2063,9 @@ boot)   # start at boot, early part - see "start at boot" above. Must stay quick
   # boots left stock (start at boot off, or the boot.trial limit) append to the boot log instead, so a
   # run of stock boots never pushes the logs of the last real attempt out of the history.
   UP=1; LOG=$BOOTLOG
+  # the Owner menu (opt-in): a separate background process, started first so its binds are in place
+  # before the launcher loads the home screen; it never waits on, or is waited on by, the CarPlay part
+  menu_boot_hook
   boot_head(){
     L "==== start at boot: early part (before AppProjection and vbtd start)  build $VBTD_PATCHED_SHA ===="
     R_ "  own smack label: $(cat /proc/self/attr/current 2>/dev/null) (the unit runs it as _, like Run from USB), work dir $B"
@@ -1969,6 +2204,79 @@ connect_early=30"
   L "bootrun done - iap2bt milestones so far: $(grep -v tap_event "$R/state" 2>/dev/null | tr '\n' ' ')"
   sync 2>/dev/null; exit 0
   ;;
+menu-bind)   # Owner menu: bake the token into the staged QML and bind it (bounded by its caller)
+  UP=1; LOG=$MENU/log/menu.log
+  menu_installed || { menu_log "menu-bind: the menu is not installed in $MENU"; exit 1; }
+  menu_bake || { menu_log "menu-bind: nothing baked - not bound"; exit 1; }
+  menu_bind; exit $?
+  ;;
+menu-boot)   # Owner menu at boot (started by boot's menu_boot_hook, in the background)
+  UP=1; LOG=$MENU/log/menu.log
+  menu_installed || { menu_log "menu-boot: enabled but not installed - nothing done"; exit 0; }
+  rm -f "$MRUN/bound"; mkdir -p "$MRUN" 2>/dev/null
+  if menu_stick_off; then menu_log "menu-boot: om-menu-off on a stick - not bound this boot (stock home screen while it is in)"
+  elif menu_trial_gate; then
+    hp=$(menu_home_pid); mb_go=1; ha=""
+    [ -n "$hp" ] && ha=$(menu_proc_age "$hp")
+    # only a home screen up for 10 s or more is taken as loaded before the bind (not counted);
+    # a younger one, or an age that cannot be read, counts like no home screen at all
+    if [ -z "$hp" ] || [ -z "$ha" ] || [ "$ha" -lt 10 ]; then
+      # like hudshim.trial: a count that cannot be written means no bind (stock home screen)
+      menu_trial_bump || { mb_go=0; menu_log "menu-boot: cannot write $MENU_TRIAL - not bound this boot (stock home screen)"; }
+    else menu_log "menu-boot: the home screen was already running (${ha} s) - this boot is not counted in the trial"; fi
+    if [ "$mb_go" = 0 ]; then :
+    elif menu_bounded 6 sh "$0" menu-bind; then
+      menu_log "menu-boot: bound (boot trial $(cat "$MENU_TRIAL" 2>/dev/null) of $MENU_TRIAL_MAX)"
+      menu_svc start   # at once: pop-ups retry until the session bus is up
+      menu_log "menu-boot: helper $(sh "$MENU/om_svc.sh" state 2>/dev/null)"
+      [ -n "$hp" ] && menu_log "menu-boot: the menu shows after the home screen's next restart (menu-on restarts it)"
+    else menu_unbind; menu_log "menu-boot: bind step failed or timed out (6 s) - stock home screen this boot"; fi
+  fi
+  # for 2 min, after the bind: a stick with om-menu-off (mounted late) unbinds (enabled stays), and connman
+  # Wi-Fi that SSH's own AP left off is switched back on once connmand runs (bounded, retried)
+  i=0
+  while [ $i -lt 120 ]; do
+    if [ -s "$MRUN/bound" ] && menu_stick_off; then menu_log "menu-boot: om-menu-off on a stick - stock home screen while it is in (menu stays enabled)"; menu_teardown keep; break; fi
+    if [ -f "$MENU/ssh/.connman-wifi-off" ] && [ -f "$MENU/om_ssh.sh" ] && pidof connmand >/dev/null 2>&1 && ! menu_bootrun_busy; then
+      menu_bounded 10 sh "$MENU/om_ssh.sh" bootfix && menu_log "menu-boot: connman Wi-Fi back on"
+    fi
+    [ -s "$MRUN/bound" ] || [ -f "$MENU/ssh/.connman-wifi-off" ] || break
+    sleep 1; i=$((i + 1))
+  done
+  menu_log "menu-boot: done (helper $(sh "$MENU/om_svc.sh" state 2>/dev/null))"
+  exit 0
+  ;;
+menu-on)
+  : > "$LOG"; L "==== Owner menu: ON ===="
+  menu_installed || finish FAILED "the Owner menu is not installed in $MENU (run menu_install.sh first)"
+  mkdir -p "$MRUN" 2>/dev/null; : > "$MENU/enabled"; durable_set "$MENU_TRIAL" 0
+  # already bound: unbind first, so the fresh bake (and token) is what gets bound
+  [ -s "$MRUN/bound" ] && { menu_svc stop; menu_unbind; }
+  menu_bounded 15 sh "$0" menu-bind || { menu_unbind; L "bind step failed or timed out - see menu/log/menu.log"; }
+  MENU_NB=$(cat "$MRUN/bound" 2>/dev/null | grep -c .)
+  if [ "$MENU_NB" -gt 0 ]; then
+    menu_svc start
+    if ! menu_restart_home; then
+      menu_svc stop; MENU_NB=0; MENU_HOMEFAIL=1; rm -f "$MENU/enabled"
+      L "the home screen did not come back within 20 s - binds undone and the menu turned OFF (enabled removed)"
+      menu_log "menu-on: the home screen did not come back - menu undone and turned OFF (enabled removed)"
+    fi
+  else L "nothing bound - helper not started, home screen untouched"; fi
+  tail -n 20 "$MENU/log/menu.log" >> "$LOG" 2>/dev/null
+  ;;
+menu-off)
+  : > "$LOG"; L "==== Owner menu: OFF ===="
+  [ -s "$MRUN/bound" ] || menu_log "menu-off: nothing was bound"
+  menu_teardown restart
+  tail -n 10 "$MENU/log/menu.log" >> "$LOG" 2>/dev/null
+  ;;
+menu-status)
+  : > "$LOG"; L "==== Owner menu: STATUS ===="
+  L "installed: $(menu_installed && echo yes || echo no), enabled at boot: $(menu_enabled && echo yes || echo no), token: $([ -s "$MENU/token" ] && echo present || echo none), boot trial: $(cat "$MENU_TRIAL" 2>/dev/null || echo -)"
+  L "bound now: $(tr '\n' ' ' < "$MRUN/bound" 2>/dev/null)"
+  L "helper: $(sh "$MENU/om_svc.sh" state 2>/dev/null || echo none), star: $(sh "$MENU/om_starkey.sh" state 2>/dev/null)"
+  tail -n 20 "$MENU/log/menu.log" >> "$LOG" 2>/dev/null
+  ;;
 on)
   : > "$LOG"; : > "$BLOG"; : > "$APLOG"
   L "==== iAP2 BT bridge: ON   uid=$(id -u)  build $VBTD_PATCHED_SHA ===="
@@ -2083,6 +2391,9 @@ uninstall)
   stop_bridge
   unbind_vbtd
   ap_down
+  # the Owner menu: helper, SSH, CAN log stopped, binds undone (its files go below); without a
+  # reboot the home screen is restarted so it shows the stock menu
+  if [ "$NOREBOOT" -eq 1 ]; then menu_teardown restart; else menu_teardown; fi
   if [ "$NOREBOOT" -eq 1 ]; then
     restart_vbtd
     audio_down
@@ -2107,6 +2418,8 @@ uninstall)
   rm -f /etc/systemd/system/om-hudshim-early.service
   systemctl daemon-reload 2>/dev/null || true
   rm -rf "$OM/iap2" "$OM/a" "$OM/b" "$OM/mm" "$OM/audio" "$OM/history" "$OM/flight-last-session"
+  menu_key_remove
+  rm -rf "$OM/menu" /run/om-menu
   clear_run_dir
   rm -f "$OM/ev-soc" "$OM/vbt-capture.log" "$OM/cpaac-live.log" "$OM/iap2bt.log" "$OM/flight-recorder.log" "$OM"/iap2-*.log
   rmdir "$OM" 2>/dev/null || true
@@ -2126,5 +2439,9 @@ case "$MODE" in
   on) finish DONE "bridge $(kill -0 "$(cat "$R/pid" 2>/dev/null)" 2>/dev/null && echo running || echo NOT running), AP $(ap_on_air && echo on air || echo DOWN)" ;;
   status) finish DONE "last milestone: $(grep -v tap_event "$R/state" 2>/dev/null | tail -1)" ;;
   off) finish DONE "stopped - the stock car again (a reboot does the same)" ;;
+  menu-on) [ "${MENU_NB:-0}" -gt 0 ] && finish DONE "Owner menu on: $MENU_NB file(s) bound, helper $(sh "$MENU/om_svc.sh" state 2>/dev/null)"
+           [ "${MENU_HOMEFAIL:-0}" = 1 ] && finish FAILED "Owner menu: the home screen did not come back after the bind - undone and turned OFF (enabled removed)"
+           finish FAILED "Owner menu: nothing bound - see menu/log/menu.log" ;;
+  menu-off) finish DONE "Owner menu off: stock home screen, helper stopped" ;;
   *) finish DONE "mode $MODE" ;;
 esac

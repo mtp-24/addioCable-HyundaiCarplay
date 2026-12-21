@@ -422,7 +422,7 @@ for mode in --no-reboot ""; do
     rm(){ echo "rm $*" >> "$W/rms"; }
     reboot(){ echo reboot >> "$W/reboots"; return 0; }
     systemctl(){ echo "systemctl $*" >> "$W/reboots"; return 0; }
-    for f in stop_bridge unbind_vbtd ap_down restart_vbtd audio_down popup_unbind notice_unbind bt_ui_unbind hudshim_down unbind_fw unbind_dlt mount rmdir sync pgrep kill; do eval "$f(){ :; }"; done
+    for f in stop_bridge unbind_vbtd ap_down restart_vbtd audio_down popup_unbind notice_unbind bt_ui_unbind hudshim_down unbind_fw unbind_dlt menu_teardown menu_key_remove mount rmdir sync pgrep kill; do eval "$f(){ :; }"; done
     OM=$W/uom R=$W/urun
     eval "$ub" ) > /dev/null 2>&1
   m=${mode:-reboot}
@@ -439,7 +439,7 @@ run_uninstall(){   # run_uninstall <mode> <mount rc> <root_ro rc>
     rm(){ echo "rm $*" >> "$W/rms"; }
     reboot(){ echo reboot >> "$W/reboots"; return 0; }
     systemctl(){ echo "systemctl $*" >> "$W/reboots"; return 0; }
-    for f in stop_bridge stop_pidfiles unbind_vbtd ap_down restart_vbtd audio_down popup_unbind notice_unbind bt_ui_unbind hudshim_down unbind_fw unbind_dlt rmdir sync pgrep kill; do eval "$f(){ :; }"; done
+    for f in stop_bridge stop_pidfiles unbind_vbtd ap_down restart_vbtd audio_down popup_unbind notice_unbind bt_ui_unbind hudshim_down unbind_fw unbind_dlt menu_teardown menu_key_remove rmdir sync pgrep kill; do eval "$f(){ :; }"; done
     eval "mount(){ echo \"mount \$*\" >> \"$W/mnts\"; return $mrc; }"
     eval "root_ro(){ return $rrc; }"
     OM=$W/uom R=$W/urun
@@ -947,6 +947,288 @@ rm -f "$OM/iap2/iap2_ap.txt"; c=$(conf_24) && echo "$c" > "$R/ap_conf"
 ap_pids(){ echo 333; }; proc_conf(){ [ "$1" = 333 ] && cat "$R/ap_conf"; }; ap_creds
 command grep -q 'psk="bundle-pass-123"' "$c" && [ "$AP_PSK/$AP_SSID" = "bundle-pass-123/Bundle-CarPlay" ] && ok "baked-PSK car without iap2_ap.txt: the bundle's name/passphrase on air and advertised (as before)" || bad "baked path: '$AP_SSID' ${#AP_PSK} chars"
 unset -f ap_ssid pidof ap_pids proc_conf
+
+# ---------------------------------------------------------------- Owner menu: bind bookkeeping, boot hook
+need psk_write menu_log menu_enabled menu_installed menu_bounded menu_token menu_targets menu_home_uid menu_bake menu_bind menu_unbind menu_restart_home menu_boot_hook
+OM=$W/omm; MENU=$OM/menu; MRUN=$W/mrun; MENU_PM=$W/mounts; MENU_PROC=/proc; MENU_PASSWD=$W/passwd; mkdir -p "$MENU/qml" "$MRUN"; : > "$MENU_PM"
+menu_home_pid(){ return 1; }
+sha(){ sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+mount(){ [ "$1" = --bind ] || return 1; echo "$2 $3" >> "$W/mount.calls"; echo "/dev/x $3 ext4 rw 0 0" >> "$MENU_PM"; }
+umount(){ _f=$1; [ "$1" = -l ] && _f=$2; echo "$_f" >> "$W/umount.calls"; grep -v " $_f " "$MENU_PM" > "$MENU_PM.n"; mv "$MENU_PM.n" "$MENU_PM"; }
+A=/app/share/AppHomeScreen/qml_new2.0; mkdir -p "$A/component" "$A/HomeScreen"
+echo 'Item { id: stock1 }' > "$A/component/One.qml"; echo 'Item { id: stock2 }' > "$A/component/Two.qml"
+echo 'Item { id: stock3 }' > "$A/HomeScreen/Three.qml"; echo 'Item { id: stock4 }' > "$A/HomeScreen/Four.qml"
+printf 'Item {\n property string omToken: "@OM_TOKEN@"\n}\n' > "$MENU/qml/one.qml"
+for n in two three four; do echo "Item { id: $n }" > "$MENU/qml/$n.qml"; done
+echo 'Item { id: broken ' > "$MENU/qml/bad.qml"; echo 'Item { id: stockbad }' > "$A/component/Bad.qml"
+{ echo "# comment"
+  echo "$A/component/One.qml|one.qml|$(sha "$A/component/One.qml")"
+  echo "$A/component/Two.qml|two.qml|0000000000000000000000000000000000000000000000000000000000000000"
+  echo "$A/HomeScreen/Three.qml|three.qml|$(sha "$A/HomeScreen/Three.qml")"
+  echo "$A/HomeScreen/Four.qml|four.qml|$(sha "$A/HomeScreen/Four.qml")"
+  echo "$A/HomeScreen/Gone.qml|gone.qml|$(sha "$A/HomeScreen/Four.qml")"
+  echo "/etc/passwd|one.qml|$(sha "$A/component/One.qml")"
+  echo "$A/../../../etc/x.qml|one.qml|$(sha "$A/component/One.qml")"
+  echo "$A/component/One.qml|../one.qml|$(sha "$A/component/One.qml")"
+  echo "$A/component/Bad.qml|bad.qml|$(sha "$A/component/Bad.qml")"
+} > "$MENU/targets.txt"
+n=$(menu_targets | wc -l); [ "$n" -eq 6 ] && ok "menu_targets: only AppHomeScreen *.qml targets, plain names, 64-hex shas (3 bad lines dropped)" || bad "menu_targets: $n lines: $(menu_targets)"
+menu_token > "$W/tok1"; t1=$(cat "$W/tok1"); t2=$(menu_token)
+case "$t1" in ????????????????????????????????) ;; *) t1=bad ;; esac
+[ "$t1" != bad ] && [ "$t1" = "$t2" ] && [ "$(stat -c %a "$MENU/token")" = 600 ] && ok "menu_token: 32 hex digits from urandom, kept across calls, mode 0600" || bad "menu_token: '$t1' '$t2' $(stat -c %a "$MENU/token" 2>/dev/null)"
+case "$t1" in *[!0-9a-f]*) bad "token not hex: $t1" ;; esac
+echo short > "$MENU/token"; t3=$(menu_token); [ "$t3" != short ] && [ ${#t3} -eq 32 ] && ok "menu_token: a malformed token file is replaced" || bad "malformed token kept"
+menu_bake
+grep -q "omToken: \"$t3\"" "$MENU/live/one.qml" && ! grep -q '@OM_TOKEN@' "$MENU/live/one.qml" && ok "menu_bake: the token is baked into the live copy" || bad "bake: $(cat "$MENU/live/one.qml")"
+[ "$(stat -c %a "$MENU/live/one.qml")" = 600 ] && ok "menu_bake: live copies are 0600 (the home screen runs as root)" || bad "live mode $(stat -c %a "$MENU/live/one.qml")"
+grep -q '@OM_TOKEN@' "$MENU/qml/one.qml" && ok "menu_bake: the staged template keeps its placeholder" || bad "template changed"
+[ ! -e "$MENU/live/bad.qml" ] && grep -q 'bad.qml failed the checks' "$MENU/log/menu.log" && ok "menu_bake: an unbalanced file is not used" || bad "bad.qml baked"
+: > "$W/mount.calls"; : > "$W/umount.calls"
+echo "/dev/y $A/HomeScreen/Four.qml ext4 rw 0 0" >> "$MENU_PM"           # bound by someone else
+menu_bind; rc=$?
+[ "$rc" -ne 0 ] && [ ! -s "$W/mount.calls" ] && [ ! -s "$MRUN/bound" ] && ok "menu_bind all-or-nothing: one bad target (sha / foreign mount / missing / not baked) -> zero binds" || bad "partial bind: rc $rc, $(cat "$W/mount.calls")"
+for w in 'Two.qml differs' 'Four.qml is already bound by something else' 'Gone.qml not on this unit' 'no baked copy for bad.qml' 'NOTHING bound'; do
+  grep -q "$w" "$MENU/log/menu.log" || bad "bind check not logged: $w"
+done; ok "menu_bind logs every reason the set was refused"
+# a complete set: One + Three
+{ echo "$A/component/One.qml|one.qml|$(sha "$A/component/One.qml")"; echo "$A/HomeScreen/Three.qml|three.qml|$(sha "$A/HomeScreen/Three.qml")"; } > "$MENU/targets.txt"
+menu_bake && ok "menu_bake: a complete set bakes" || bad "bake of the complete set failed"
+menu_bind && grep -q "live/one.qml $A/component/One.qml" "$W/mount.calls" && grep -q "live/three.qml $A/HomeScreen/Three.qml" "$W/mount.calls" && ok "menu_bind: a complete set is bound from menu/live" || bad "bind: $(cat "$W/mount.calls")"
+[ "$(cat "$MRUN/bound")" = "$(printf '%s\n%s' "$A/component/One.qml" "$A/HomeScreen/Three.qml")" ] && ok "menu_bind: exactly our binds recorded in /run" || bad "bound list: $(cat "$MRUN/bound")"
+[ -f "$MENU/orig/one.qml" ] && cmp -s "$MENU/orig/one.qml" "$A/component/One.qml" && ok "menu_bind: pristine copy kept in /rw_data (menu/orig), /app untouched" || bad "orig copy"
+grep -q 'stock1' "$A/component/One.qml" && ok "menu_bind never writes the target file" || bad "target written"
+menu_bind; [ "$(wc -l < "$W/mount.calls")" -eq 2 ] && [ "$(wc -l < "$MRUN/bound")" -eq 2 ] && ok "menu_bind twice: no double bind" || bad "double bind: $(cat "$W/mount.calls")"
+menu_unbind
+[ "$(sort "$W/umount.calls" | uniq | tr '\n' ' ')" = "$A/HomeScreen/Three.qml $A/component/One.qml " ] && ok "menu_unbind: only our recorded binds are undone" || bad "unbind: $(cat "$W/umount.calls")"
+grep -q " $A/HomeScreen/Four.qml " "$MENU_PM" && [ ! -e "$MRUN/bound" ] && ok "menu_unbind: the foreign mount stays, the record goes" || bad "unbind side effects"
+echo "/etc/passwd" > "$MRUN/bound"; : > "$W/umount.calls"; menu_unbind; [ ! -s "$W/umount.calls" ] && ok "menu_unbind: a record outside AppHomeScreen is ignored" || bad "unbind followed a forged record"
+grep -q " $A/HomeScreen/Four.qml " "$MENU_PM" || bad "foreign mount lost"
+# a mount that fails half-way: every bind made so far is undone, nothing stays recorded
+echo 'Item { id: stock5 }' > "$A/HomeScreen/Five.qml"; echo 'Item { id: five }' > "$MENU/qml/five.qml"
+{ echo "$A/component/One.qml|one.qml|$(sha "$A/component/One.qml")"; echo "$A/HomeScreen/Three.qml|three.qml|$(sha "$A/HomeScreen/Three.qml")"
+  echo "$A/HomeScreen/Five.qml|five.qml|$(sha "$A/HomeScreen/Five.qml")"; } > "$MENU/targets.txt"
+menu_bake >/dev/null
+mount(){ [ "$1" = --bind ] || return 1; case "$3" in *Three.qml) return 1 ;; esac; echo "$2 $3" >> "$W/mount.calls"; echo "/dev/x $3 ext4 rw 0 0" >> "$MENU_PM"; }
+: > "$W/mount.calls"; : > "$W/umount.calls"
+menu_bind; rc=$?
+[ "$rc" -ne 0 ] && grep -qx "$A/component/One.qml" "$W/umount.calls" && ! grep -q " $A/component/One.qml " "$MENU_PM" && [ ! -s "$MRUN/bound" ] && ! grep -q Five "$W/mount.calls" \
+  && ok "menu_bind: a mount failing half-way rolls back the binds already made (nothing left bound or recorded)" || bad "rollback: rc $rc mounts=$(cat "$W/mount.calls") umounts=$(cat "$W/umount.calls") bound=$(cat "$MRUN/bound" 2>/dev/null)"
+mount(){ [ "$1" = --bind ] || return 1; echo "$2 $3" >> "$W/mount.calls"; echo "/dev/x $3 ext4 rw 0 0" >> "$MENU_PM"; }
+# a record is written before its mount (a step killed mid-mount is still undone by menu_unbind)
+mount(){ [ "$1" = --bind ] || return 1; grep -qx "$3" "$MRUN/bound" && echo "recorded-first $3" >> "$W/mount.calls"; echo "/dev/x $3 ext4 rw 0 0" >> "$MENU_PM"; }
+: > "$W/mount.calls"; menu_bind; [ "$(grep -c recorded-first "$W/mount.calls")" -eq 3 ] && ok "menu_bind: each target is recorded in /run before it is mounted" || bad "record order: $(cat "$W/mount.calls")"
+menu_unbind >/dev/null
+mount(){ [ "$1" = --bind ] || return 1; echo "$2 $3" >> "$W/mount.calls"; echo "/dev/x $3 ext4 rw 0 0" >> "$MENU_PM"; }
+# the restart check: no new home screen pid within the wait -> everything unbound, rc 1
+menu_bind >/dev/null; hp_n=0
+menu_home_pid(){ echo 4242; }; kill(){ :; }; MENU_HOME_WAIT=2
+menu_restart_home; rc=$?
+[ "$rc" -ne 0 ] && [ ! -s "$MRUN/bound" ] && grep -q 'did not come back' "$MENU/log/menu.log" && ok "menu_restart_home: no new home screen pid within the wait -> all binds undone" || bad "restart check: rc $rc bound=$(cat "$MRUN/bound" 2>/dev/null)"
+echo 1 > "$W/hp.n"; menu_home_pid(){ n=$(cat "$W/hp.n"); echo $((n + 4000)); echo $((n + 1)) > "$W/hp.n"; }
+menu_bind >/dev/null; menu_restart_home && [ -s "$MRUN/bound" ] && ok "menu_restart_home: a new pid appears -> binds kept" || bad "restart with new pid"
+menu_unbind >/dev/null; unset -f kill menu_home_pid; unset MENU_HOME_WAIT
+need menu_home_pid
+# the stick switch and the boot trial
+need int_or durable_set menu_stick_off menu_trial_read menu_trial_gate menu_trial_bump
+mkdir -p "$W/stick"; usb_mounts(){ echo "$W/stick"; }
+menu_stick_off && bad "stick switch on without the file" || ok "menu_stick_off: no om-menu-off on the stick -> off"
+: > "$W/stick/om-menu-off"; menu_stick_off && ok "menu_stick_off: om-menu-off in a stick root -> menu stays unbound" || bad "stick file not seen"
+unset -f usb_mounts
+MENU_TRIAL=$MENU/boot.trial; MENU_TRIAL_MAX=3; : > "$MENU/enabled"; durable_set "$MENU_TRIAL" 0
+menu_trial_gate && menu_trial_bump && menu_trial_gate && menu_trial_bump && menu_trial_gate && menu_trial_bump && [ "$(cat "$MENU_TRIAL")" = 3 ] && [ -f "$MENU/enabled" ] \
+  && ok "boot trial: three bound boots counted, still enabled (limit 3)" || bad "trial count $(cat "$MENU_TRIAL")"
+[ ! -e "$MENU_TRIAL.new" ] && ok "boot trial: written through durable_set (no .new left)" || bad "trial .new left"
+rm -f "$OM/menu-disabled.log"
+menu_trial_gate; rc=$?; [ "$rc" -ne 0 ] && [ ! -f "$MENU/enabled" ] && grep -q 'BOOT TRIAL' "$MENU/log/menu.log" && grep -q 'Owner menu is now OFF' "$MENU/log/menu.log" \
+  && ok "boot trial: the 4th boot without an answer turns the menu off, loudly in menu.log" || bad "trial gate: rc $rc"
+[ "$(wc -l < "$OM/menu-disabled.log")" = 1 ] && grep -q 'turned off by the boot trial' "$OM/menu-disabled.log" && ok "boot trial: one line in /rw_data/om/menu-disabled.log" || bad "menu-disabled.log: $(cat "$OM/menu-disabled.log" 2>/dev/null)"
+for v in '' 'x;y' ' 1'; do printf '%s' "$v" > "$MENU_TRIAL"; : > "$MENU/enabled"; menu_trial_gate && bad "garbled trial '$v' passed the gate"; done
+rm -f "$MENU_TRIAL"; : > "$MENU/enabled"; menu_trial_gate && bad "missing trial passed the gate" || ok "boot trial: an empty, garbled or missing count reads as the limit (fail safe: not bound)"
+durable_set "$MENU_TRIAL" 1; menu_trial_bump; [ "$(cat "$MENU_TRIAL")" = 2 ] && ok "boot trial: bump adds one" || bad "bump: $(cat "$MENU_TRIAL")"
+# trial write failure -> no bind; bootfix waits for CarPlay's bootrun (the menu-boot branch, stubbed)
+mkdir -p "$W/nodir_parent"; MENU_TRIAL_SAVE=$MENU_TRIAL; MENU_TRIAL=$W/no/such/dir/boot.trial
+menu_trial_bump && bad "trial bump into a missing dir succeeded" || ok "menu_trial_bump: a count that cannot be written returns failure"
+MENU_TRIAL=$MENU_TRIAL_SAVE
+mbb=$(awk '/^menu-boot\)/{p=1; next} p && /^  ;;$/{exit} p' "$TPL")
+run_mb(){ ( set +u
+    menu_installed(){ return 0; }; menu_stick_off(){ return 1; }; menu_trial_gate(){ return 0; }; menu_home_pid(){ return 1; }
+    menu_trial_bump(){ [ -f "$W/mb.bumpfail" ] && return 1; echo bump >> "$W/mb.calls"; }
+    menu_unbind(){ echo unbind >> "$W/mb.calls"; }; menu_svc(){ echo "svc $1" >> "$W/mb.calls"; }
+    menu_bounded(){ shift; echo "bounded $*" >> "$W/mb.calls"; case "$*" in *bootfix) rm -f "$MENU/ssh/.connman-wifi-off" ;; *menu-bind) echo "$A/x.qml" > "$MRUN/bound"; rm -f "$MRUN/bound" ;; esac; return 0; }
+    pidof(){ return 0; }; sleep(){ :; }
+    menu_bootrun_busy(){ n=$(cat "$W/mb.busy" 2>/dev/null || echo 0); echo $((n + 1)) > "$W/mb.busy"; [ "$n" -lt 2 ] && { echo busy >> "$W/mb.calls"; return 0; }; return 1; }
+    eval "$mbb" ) > /dev/null 2>&1; }
+rm -f "$W/mb.calls" "$W/mb.busy"; : > "$W/mb.bumpfail"; mkdir -p "$MENU/ssh"; rm -f "$MENU/ssh/.connman-wifi-off"; : > "$MENU/om_ssh.sh"
+run_mb; rm -f "$W/mb.bumpfail"
+! grep -q 'menu-bind' "$W/mb.calls" 2>/dev/null && grep -q "cannot write $MENU_TRIAL - not bound" "$MENU/log/menu.log" && ok "menu-boot: trial count not writable -> no bind, logged (stock home screen)" || bad "bump failure: $(cat "$W/mb.calls" 2>/dev/null)"
+rm -f "$W/mb.calls" "$W/mb.busy"; : > "$MENU/ssh/.connman-wifi-off"
+run_mb
+[ "$(grep -n . "$W/mb.calls" | grep -E 'busy|bootfix' | cut -d: -f2- | tr '\n' ' ')" = "busy busy bounded sh $MENU/om_ssh.sh bootfix " ] && grep -q 'bump' "$W/mb.calls" && grep -q 'menu-bind' "$W/mb.calls" \
+  && ok "menu-boot: bootfix waits while CarPlay's bootrun runs, then runs once (bounded) inside the loop" || bad "bootfix deferral: $(cat "$W/mb.calls" | tr '\n' ' ')"
+rm -f "$MENU/om_ssh.sh"
+# menu-boot, behaviour: every step stubbed and logged in order
+run_mb2(){ ( set +u
+    menu_installed(){ return 0; }
+    menu_stick_off(){ n=$(cat "$W/mb.sn" 2>/dev/null || echo 0); echo $((n + 1)) > "$W/mb.sn"; echo stick >> "$W/mb.calls"
+      [ -f "$W/mb.stick" ] && return 0; [ -f "$W/mb.latestick" ] && [ "$n" -ge 2 ] && return 0; return 1; }
+    menu_trial_gate(){ echo gate >> "$W/mb.calls"; return 0; }
+    menu_home_pid(){ echo hp >> "$W/mb.calls"; [ -s "$W/mb.hp" ] && cat "$W/mb.hp"; }
+    menu_proc_age(){ echo "age $1" >> "$W/mb.calls"; [ -s "$W/mb.age" ] && cat "$W/mb.age"; }
+    menu_trial_bump(){ echo bump >> "$W/mb.calls"; }
+    menu_unbind(){ echo unbind >> "$W/mb.calls"; }; menu_svc(){ echo "svc $1" >> "$W/mb.calls"; }
+    menu_teardown(){ echo "teardown $*" >> "$W/mb.calls"; rm -f "$MRUN/bound"; }
+    menu_bounded(){ shift; case "$*" in *menu-bind) echo bind >> "$W/mb.calls"; echo "$A/x.qml" > "$MRUN/bound" ;; *) echo "bounded $*" >> "$W/mb.calls" ;; esac; return 0; }
+    pidof(){ return 1; }; sleep(){ :; }; menu_bootrun_busy(){ return 1; }
+    eval "$mbb" ) > /dev/null 2>&1; }
+mb_reset(){ rm -f "$W/mb.calls" "$W/mb.sn" "$W/mb.stick" "$W/mb.latestick" "$W/mb.hp" "$W/mb.age" "$MRUN/bound"; : > "$MENU/enabled"; }
+mb_seq(){ grep -v '^stick$' "$W/mb.calls" | tr '\n' ' '; }
+mb_reset; run_mb2
+[ "$(head -n 1 "$W/mb.calls")" = stick ] && [ "$(mb_seq)" = "gate hp bump bind svc start " ] \
+  && ok "menu-boot (behaviour): stick check, trial gate, home screen check, trial +1, bind, helper - in that order" || bad "menu-boot order: $(tr '\n' ' ' < "$W/mb.calls")"
+mb_reset; : > "$W/mb.stick"; run_mb2
+! grep -q 'bind\|bump\|gate' "$W/mb.calls" && ok "menu-boot (behaviour): om-menu-off on a stick at boot -> no gate, no count, no bind" || bad "stick at boot: $(tr '\n' ' ' < "$W/mb.calls")"
+mb_reset; echo 4242 > "$W/mb.hp"; echo 30 > "$W/mb.age"; run_mb2
+[ "$(mb_seq)" = "gate hp age 4242 bind svc start " ] && grep -q 'already running (30 s) - this boot is not counted' "$MENU/log/menu.log" \
+  && ok "menu-boot: a home screen up for 30 s -> this boot is not counted, bound for its next restart" || bad "home 30 s: $(mb_seq)"
+mb_reset; echo 4242 > "$W/mb.hp"; echo 3 > "$W/mb.age"; run_mb2
+[ "$(mb_seq)" = "gate hp age 4242 bump bind svc start " ] && ok "menu-boot: a home screen up for only 3 s -> counted like a fresh start (trial +1)" || bad "home 3 s: $(mb_seq)"
+mb_reset; echo 4242 > "$W/mb.hp"; run_mb2
+[ "$(mb_seq)" = "gate hp age 4242 bump bind svc start " ] && ok "menu-boot: home screen age unreadable -> counted (fail safe)" || bad "home age unknown: $(mb_seq)"
+mb_reset; : > "$W/mb.latestick"; run_mb2
+grep -qx 'teardown keep' "$W/mb.calls" && ! grep -q 'teardown restart' "$W/mb.calls" && [ -f "$MENU/enabled" ] && grep -q 'stock home screen while it is in (menu stays enabled)' "$MENU/log/menu.log" \
+  && ok "menu-boot: a stick with om-menu-off showing up late -> menu_teardown keep, enabled stays" || bad "late stick: $(tr '\n' ' ' < "$W/mb.calls")"
+rm -f "$MRUN/bound"
+# menu_teardown keep: dropbear (not the Wi-Fi), helper, unbind, home screen restart; enabled stays
+need menu_teardown
+( set +u; menu_bounded(){ shift; echo "bounded $*" >> "$W/td.calls"; }; menu_svc(){ echo "svc $1" >> "$W/td.calls"; }
+  menu_unbind(){ echo unbind >> "$W/td.calls"; rm -f "$MRUN/bound"; }; menu_restart_home(){ echo restart >> "$W/td.calls"; }
+  : > "$MENU/om_ssh.sh"; : > "$MENU/om_canlog.sh"; : > "$MENU/enabled"; echo "$A/x.qml" > "$MRUN/bound"; rm -f "$W/td.calls"
+  menu_teardown keep ) 2>/dev/null
+[ "$(tr '\n' ' ' < "$W/td.calls")" = "bounded sh $MENU/om_ssh.sh stop-dropbear svc stop unbind restart " ] && [ -f "$MENU/enabled" ] \
+  && ok "menu_teardown keep: om_ssh stop-dropbear (no Wi-Fi restore), helper stopped, unbound, home screen restarted; enabled kept" || bad "teardown keep: $(tr '\n' ' ' < "$W/td.calls"), enabled=$([ -f "$MENU/enabled" ] && echo y)"
+( set +u; menu_bounded(){ shift; echo "bounded $*" >> "$W/td.calls"; }; menu_svc(){ echo "svc $1" >> "$W/td.calls"; }
+  menu_unbind(){ echo unbind >> "$W/td.calls"; }; menu_restart_home(){ echo restart >> "$W/td.calls"; }
+  : > "$MENU/enabled"; rm -f "$W/td.calls" "$MRUN/bound"; menu_teardown ) 2>/dev/null
+grep -q 'om_ssh.sh stop$' "$W/td.calls" && [ ! -f "$MENU/enabled" ] && ! grep -q restart "$W/td.calls" && ok "menu_teardown (off): enabled removed, full om_ssh stop, no restart when nothing was bound" || bad "teardown: $(tr '\n' ' ' < "$W/td.calls")"
+rm -f "$MENU/om_ssh.sh" "$MENU/om_canlog.sh"
+# menu_proc_age: /proc/<pid>/stat starttime (field 22, after a comm with spaces and ')') vs uptime
+need menu_proc_age
+MENU_PROC_SAVE=$MENU_PROC; MENU_PROC=$W/fproc; mkdir -p "$MENU_PROC/77"
+echo "12345.67 999.00" > "$MENU_PROC/uptime"
+echo "77 (App Home) Screen) S 1 77 77 0 -1 4194560 100 0 0 0 5 5 0 0 20 0 9 0 1200000 100000 200 4294967295" > "$MENU_PROC/77/stat"
+a=$(menu_proc_age 77); [ "$a" = $((12345 - 12000)) ] && ok "menu_proc_age: starttime / CLK_TCK against uptime ($a s; a ')' in the name does not shift the fields)" || bad "proc age: '$a'"
+a=$(menu_proc_age 78); [ -z "$a" ] && ok "menu_proc_age: no such process -> nothing (counted as a fresh start)" || bad "proc age of a missing pid: '$a'"
+MENU_PROC=$MENU_PROC_SAVE
+# menu.log is capped like om_lib's mlog: past 128 KB its last half stays
+head -c 140000 /dev/zero | tr '\0' 'x' > "$MENU/log/menu.log"; menu_log "after the cap"
+z=$(wc -c < "$MENU/log/menu.log"); [ "$z" -le 66000 ] && [ "$z" -ge 65536 ] && tail -n 1 "$MENU/log/menu.log" | grep -q 'after the cap' && ok "menu_log: menu.log past 128 KB keeps its last 64 KB ($z bytes, newest line kept)" || bad "menu.log cap: $z"
+: > "$MENU/log/menu.log"
+# unbind order: the reverse of the bind order (the home screen file, bound last, first)
+printf '%s\n' "$A/component/One.qml" "$A/component/Two.qml" "$A/HomeScreen/Three.qml" > "$MRUN/bound"
+printf '/dev/x %s ext4 rw 0 0\n' "$A/component/One.qml" "$A/component/Two.qml" "$A/HomeScreen/Three.qml" > "$MENU_PM"
+( umount(){ echo "$1" >> "$W/uo.calls"; grep -v " $1 " "$MENU_PM" > "$MENU_PM.n"; mv "$MENU_PM.n" "$MENU_PM"; }; rm -f "$W/uo.calls"; menu_unbind ) > /dev/null 2>&1
+[ "$(tr '\n' ' ' < "$W/uo.calls")" = "$A/HomeScreen/Three.qml $A/component/Two.qml $A/component/One.qml " ] && ok "menu_unbind: reverse bind order (home screen file first)" || bad "unbind order: $(tr '\n' ' ' < "$W/uo.calls")"
+: > "$MENU_PM"
+# uninstall: root's authorized_keys goes only when byte-identical to the menu's key
+need menu_key_remove
+mkdir -p "$W/rhome/.ssh" "$MENU/ssh"; echo "root:x:0:0:root:$W/rhome:/bin/sh" > "$MENU_PASSWD"
+echo "ssh-ed25519 AAAAOURS menu" > "$MENU/ssh/authorized_keys"; cp "$MENU/ssh/authorized_keys" "$W/rhome/.ssh/authorized_keys"
+menu_key_remove; [ ! -e "$W/rhome/.ssh/authorized_keys" ] && ok "uninstall: root's authorized_keys identical to the menu's key -> removed" || bad "identical key kept"
+echo "ssh-ed25519 AAAAOWNER other" > "$W/rhome/.ssh/authorized_keys"; menu_key_remove
+grep -q OWNER "$W/rhome/.ssh/authorized_keys" && ok "uninstall: a different authorized_keys is left alone" || bad "foreign key removed"
+awk '/^uninstall\)/,/^esac/' "$TPL" | grep -n 'menu_key_remove\|rm -rf "\$OM/menu"' | cut -d: -f2- | tr '\n' ' ' | grep -q '^ *menu_key_remove *rm -rf' && ok "uninstall: the key check runs before /rw_data/om/menu is removed" || bad "key removal order"
+need menu_bootrun_busy
+R_SAVE=$R; R=$W/brr; mkdir -p "$R" "$OM/iap2"
+mkdir -p "$W/fake"; printf '#!/bin/sh\nwhile :; do sleep 1; done\n' > "$W/fake/iap2_bridge.sh"; chmod +x "$W/fake/iap2_bridge.sh"
+"$W/fake/iap2_bridge.sh" bootrun & bp=$!; sleep 0.3; echo "$bp" > "$R/bootrun.pid"
+menu_bootrun_busy && bad "bootrun busy with autostart off" || ok "menu_bootrun_busy: start at boot not armed -> never waits"
+: > "$OM/iap2/autostart"; menu_bootrun_busy && ok "menu_bootrun_busy: armed and bootrun running -> wait" || bad "bootrun not seen"
+kill "$bp" 2>/dev/null; wait "$bp" 2>/dev/null; menu_bootrun_busy && bad "dead bootrun still busy" || ok "menu_bootrun_busy: bootrun gone (stale pid file) -> go"
+sleep 30 & op=$!; echo "$op" > "$R/bootrun.pid"; menu_bootrun_busy && bad "pid of another process taken as bootrun" || ok "menu_bootrun_busy: a pid file naming another process -> go"
+kill "$op" 2>/dev/null; rm -f "$OM/iap2/autostart"; R=$R_SAVE
+mo=$(awk '/^menu-on\)/,/^  ;;$/' "$TPL"); case "$mo" in *'durable_set "$MENU_TRIAL" 0'*'menu_unbind; }'*menu-bind*'MENU_HOMEFAIL=1; rm -f "$MENU/enabled"'*) ok "menu-on: trial reset, an existing bind undone before the fresh bake + bind, enabled removed when the home screen does not come back" ;; *) bad "menu-on order" ;; esac
+# bounded steps and the boot hook
+t0=$(date +%s); { menu_bounded 1 sh -c 'sleep 20'; } 2>/dev/null; rc=$?; t1=$(date +%s)
+[ "$rc" -ne 0 ] && [ $((t1 - t0)) -le 3 ] && ok "menu_bounded: a hanging step is killed after its bound ($((t1 - t0)) s, rc $rc)" || bad "menu_bounded: rc $rc after $((t1 - t0)) s"
+menu_bounded 3 true && ok "menu_bounded: a quick step returns its status at once" || bad "menu_bounded true"
+{ echo '#!/bin/sh'
+  echo "case \"\${1:-}\" in menu-boot) echo started > $W/hook.started; exec sleep 30 ;; esac"
+  echo "W=$W; MENU=$MENU"; for f in menu_log menu_enabled menu_boot_hook; do extract "$f"; done
+  echo 'L(){ :; }; menu_boot_hook; echo "rc=$?"'; } > "$W/hookrun.sh"
+rm -f "$MENU/enabled" "$W/hook.started"; sh "$W/hookrun.sh" > "$W/hook.out"; sleep 1
+[ ! -e "$W/hook.started" ] && ok "boot hook: menu not enabled -> nothing started" || bad "boot hook ran without the enabled flag"
+: > "$MENU/enabled"; t0=$(date +%s); sh "$W/hookrun.sh" > "$W/hook.out"; t1=$(date +%s)
+[ $((t1 - t0)) -le 1 ] && grep -q 'rc=0' "$W/hook.out" && ok "boot hook returns at once (rc 0) even while menu-boot hangs - CarPlay boot is never held up" || bad "boot hook blocked $((t1 - t0)) s: $(cat "$W/hook.out")"
+i=0; while [ $i -lt 30 ] && [ ! -s "$W/hook.started" ]; do sleep 0.1; i=$((i + 1)); done
+[ -s "$W/hook.started" ] && ok "boot hook: menu-boot started in the background" || bad "menu-boot not started"
+pkill -f "$W/hookrun.sh" 2>/dev/null; pkill -f "sleep 30" 2>/dev/null
+# where the hook sits in `boot`, and what the menu modes may not do
+awk '/^boot\)/{b=1} b && /menu_boot_hook/{print NR; exit}' "$TPL" > "$W/hl"; awk '/^boot\)/{b=1} b && /boot_head\(\)\{/{print NR; exit}' "$TPL" > "$W/bl"
+[ -s "$W/hl" ] && [ "$(cat "$W/hl")" -lt "$(cat "$W/bl")" ] && ok "boot: the menu hook runs first, before any early exit of the CarPlay part" || bad "hook position: $(cat "$W/hl") vs $(cat "$W/bl")"
+grep -q 'hudshimearly|hudshimwait|menu-boot|menu-bind) ;; \*) mark RUNNING' "$TPL" && ok "menu-boot / menu-bind leave the USB RUNNING marker alone" || bad "mark exclusion"
+awk '/^menu-bind\)/,/^menu-status\)/' "$TPL" | grep -nE '(>|cp |mv |rm |sed -i)[^|;]* /app' > "$W/aw"; [ -s "$W/aw" ] && bad "a menu mode writes /app: $(cat "$W/aw")" || ok "the menu modes never write /app (bind only)"
+awk '/^uninstall\)/,/^esac/' "$TPL" | grep -q 'rm -rf "\$OM/menu" /run/om-menu' && awk '/^uninstall\)/,/^esac/' "$TPL" | grep -q 'menu_teardown' && extract menu_teardown | grep -q menu_unbind && ok "uninstall stops the menu, undoes its binds and removes /rw_data/om/menu" || bad "uninstall menu cleanup"
+if [ -f "$PAY" ]; then grep -q 'rm -rf /rw_data/om/menu' "$PAY" && ok "payload.sh uninstall removes /rw_data/om/menu too" || bad "payload.sh menu cleanup"
+else echo "SKIP  payload.sh menu cleanup (not found at $PAY)"; fi
+unset -f sha mount umount
+
+# ---------------------------------------------------------------- payload.sh menu-off marker
+if [ -f "$PAY" ]; then
+  pb=$(awk '/^# ---- Owner menu off/{p=1} p{print} p && /^fi$/{exit}' "$PAY")
+  PM=$W/pm; mkdir -p "$PM/om/menu" "$PM/om/iap2" "$PM/run" "$PM/usb"
+  pb=$(printf '%s\n' "$pb" | sed -e "s#/rw_data/om#$PM/om#g" -e "s#/run/om-menu#$PM/run#g" -e "s#/proc/mounts#$PM/mounts#g")
+  run_pb(){ ( usb_root=$PM/usb; log(){ echo "$*" >> "$PM/log"; }
+      sh(){ echo "sh $*" >> "$PM/calls"; return 0; }
+      umount(){ echo "umount $*" >> "$PM/calls"; [ -f "$PM/stuck" ] && return 1; _u=$((${_u:-0} + 1)); [ "$1" = -l ] || [ "$_u" -ge 2 ] && { grep -v " ${2:-$1} " "$PM/mounts" > "$PM/m.n"; mv "$PM/m.n" "$PM/mounts"; }; return 0; }
+      kill(){ echo "kill $*" >> "$PM/calls"; }
+      eval "$pb" ) 2>/dev/null; }
+  # with a bridge that knows menu-off
+  printf 'menu-off)\n  ;;\n' > "$PM/om/iap2/iap2_bridge.sh"; : > "$PM/om/menu/enabled"; : > "$PM/usb/menu-off"; rm -f "$PM/calls"
+  run_pb
+  grep -qx "sh $PM/om/iap2/iap2_bridge.sh menu-off" "$PM/calls" && [ ! -f "$PM/om/menu/enabled" ] && [ -f "$PM/usb/menu-off.done" ] && [ ! -f "$PM/usb/menu-off" ] \
+    && ok "payload menu-off marker: boot flag removed, iap2_bridge.sh menu-off run, marker -> menu-off.done" || bad "payload menu-off: $(cat "$PM/calls" 2>/dev/null)"
+  # an older bridge: the recorded binds only are undone
+  echo 'on)' > "$PM/om/iap2/iap2_bridge.sh"; : > "$PM/om/menu/enabled"; : > "$PM/usb/menu-off"; rm -f "$PM/calls" "$PM/usb/menu-off.done"
+  printf '%s\n%s\n' /app/share/AppHomeScreen/qml_new2.0/x/A.qml /etc/passwd > "$PM/run/bound"
+  echo "/dev/x /app/share/AppHomeScreen/qml_new2.0/x/A.qml ext4 rw 0 0" > "$PM/mounts"
+  for f in om_svc.sh om_ssh.sh om_canlog.sh; do : > "$PM/om/menu/$f"; done
+  run_pb
+  [ "$(grep -c "^umount /app/share/AppHomeScreen/qml_new2.0/x/A.qml" "$PM/calls")" = 2 ] && ! grep -q 'umount -l' "$PM/calls" && ! grep -q passwd "$PM/calls" && [ ! -f "$PM/run/bound" ] && [ ! -f "$PM/om/menu/enabled" ] \
+    && ok "payload menu-off without menu support in the bridge: only the recorded AppHomeScreen binds undone, umount repeated until gone" || bad "payload fallback: $(cat "$PM/calls" 2>/dev/null)"
+  grep -qx "sh $PM/om/menu/om_svc.sh stop" "$PM/calls" && grep -qx "sh $PM/om/menu/om_ssh.sh stop" "$PM/calls" && grep -qx "sh $PM/om/menu/om_canlog.sh off" "$PM/calls" \
+    && ok "payload fallback stops om_svc, om_ssh and om_canlog" || bad "payload fallback stops: $(grep '^sh' "$PM/calls")"
+  echo /app/share/AppHomeScreen/qml_new2.0/x/A.qml > "$PM/run/bound"; echo "/dev/x /app/share/AppHomeScreen/qml_new2.0/x/A.qml ext4 rw 0 0" > "$PM/mounts"
+  : > "$PM/stuck"; : > "$PM/usb/menu-off"; rm -f "$PM/calls"; run_pb; rm -f "$PM/stuck"
+  [ "$(grep -c "^umount /app/" "$PM/calls")" = 3 ] && grep -qx "umount -l /app/share/AppHomeScreen/qml_new2.0/x/A.qml" "$PM/calls" \
+    && ok "payload fallback: a bind that will not go after 3 tries is lazily unmounted (umount -l)" || bad "stuck bind: $(cat "$PM/calls")"
+  rm -f "$PM/usb/menu-off" "$PM/calls"; run_pb; [ ! -s "$PM/calls" ] && ok "payload: no menu-off marker -> nothing done" || bad "payload ran without the marker"
+  # fallback unbind order: reverse of the bind order (home screen file first)
+  echo 'on)' > "$PM/om/iap2/iap2_bridge.sh"; : > "$PM/usb/menu-off"; rm -f "$PM/calls" "$PM/usb/menu-off.done"
+  printf '%s\n' /app/share/AppHomeScreen/qml_new2.0/c/One.qml /app/share/AppHomeScreen/qml_new2.0/c/Two.qml /app/share/AppHomeScreen/qml_new2.0/HomeScreen/Home.qml > "$PM/run/bound"
+  printf '/dev/x %s ext4 rw 0 0\n' /app/share/AppHomeScreen/qml_new2.0/c/One.qml /app/share/AppHomeScreen/qml_new2.0/c/Two.qml /app/share/AppHomeScreen/qml_new2.0/HomeScreen/Home.qml > "$PM/mounts"
+  run_pb
+  [ "$(grep '^umount' "$PM/calls" | awk '{print $2}' | uniq | tr '\n' ' ')" = "/app/share/AppHomeScreen/qml_new2.0/HomeScreen/Home.qml /app/share/AppHomeScreen/qml_new2.0/c/Two.qml /app/share/AppHomeScreen/qml_new2.0/c/One.qml " ] \
+    && ok "payload fallback: binds undone in reverse bind order (home screen file first)" || bad "payload unbind order: $(grep '^umount' "$PM/calls" | tr '\n' ' ')"
+  grep -q 'stock home screen while this stick is in' "$PAY" && ok "payload.sh: om-menu-off means stock home screen while the stick is in (menu stays enabled)" || bad "payload om-menu-off wording"
+  # uninstall: the failure branches turn the menu off too; a clean one removes only an identical key
+  ub=$(awk '/^if \[ -n "\$UNINST_MARK" \]; then/{p=1} p{print} p && /^fi$/{exit}' "$PAY" | sed -e "s#/rw_data/om#$PM/om#g" -e "s#/etc/systemd#$PM/etc/systemd#g" -e "s#/etc/passwd#$PM/passwd#g" -e "s#/run/om-menu#$PM/run#g")
+  run_ub(){ ( UNINST_MARK=$PM/usb/uninstall; usb_root=$PM/usb; log(){ echo "$*" >> "$PM/log"; }
+      rw_root(){ [ ! -f "$PM/ro" ]; }; ro_root(){ :; }; reboot_hu(){ echo reboot >> "$PM/calls"; }; systemctl(){ :; }
+      sh(){ echo "sh $*" >> "$PM/calls"; }; umount(){ :; }
+      eval "$ub" ) > /dev/null 2>&1; }
+  mkdir -p "$PM/etc/systemd/system/multi-user.target.wants"; : > "$PM/usb/uninstall"
+  : > "$PM/ro"; mkdir -p "$PM/om/menu"; : > "$PM/om/menu/enabled"; run_ub; rm -f "$PM/ro"
+  [ ! -f "$PM/om/menu/enabled" ] && [ -f "$PM/usb/UNINSTALL-FAILED.txt" ] && ok "payload uninstall, / not writable: menu enabled flag removed too" || bad "uninstall ro: enabled=$([ -f "$PM/om/menu/enabled" ] && echo y)"
+  mkdir -p "$PM/etc/systemd/system/om-iap2-boot.service"; : > "$PM/om/menu/enabled"; rm -f "$PM/usb/UNINSTALL-FAILED.txt"; run_ub
+  [ ! -f "$PM/om/menu/enabled" ] && [ -f "$PM/usb/UNINSTALL-FAILED.txt" ] && ok "payload uninstall, boot units not removable: menu enabled flag removed too" || bad "uninstall units: enabled=$([ -f "$PM/om/menu/enabled" ] && echo y)"
+  rmdir "$PM/etc/systemd/system/om-iap2-boot.service"
+  mkdir -p "$PM/rhome/.ssh" "$PM/om/menu/ssh"; echo "root:x:0:0:root:$PM/rhome:/bin/sh" > "$PM/passwd"
+  echo "ssh-ed25519 AAAAOURS menu" > "$PM/om/menu/ssh/authorized_keys"; cp "$PM/om/menu/ssh/authorized_keys" "$PM/rhome/.ssh/authorized_keys"; rm -f "$PM/calls"
+  run_ub
+  [ ! -e "$PM/rhome/.ssh/authorized_keys" ] && [ ! -d "$PM/om/menu" ] && grep -q reboot "$PM/calls" && ok "payload uninstall: root's authorized_keys identical to the menu's key removed, menu dir gone" || bad "payload uninstall key: $(ls "$PM/rhome/.ssh" 2>&1)"
+  mkdir -p "$PM/om/menu/ssh"; echo "ssh-ed25519 AAAAOURS menu" > "$PM/om/menu/ssh/authorized_keys"; echo "ssh-ed25519 AAAAOWNER x" > "$PM/rhome/.ssh/authorized_keys"; : > "$PM/usb/uninstall"
+  run_ub; grep -q OWNER "$PM/rhome/.ssh/authorized_keys" && ok "payload uninstall: a different authorized_keys is left alone" || bad "payload removed a foreign key"
+else echo "SKIP  payload menu-off (not found at $PAY)"; fi
 
 echo; [ "$fail" -eq 0 ] && echo "ALL PASS" || echo "SOME TESTS FAILED"
 exit "$fail"

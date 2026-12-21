@@ -26,6 +26,10 @@
 #   display-stock  opt into framework 243x91 default on 12.3" panels -> reboot
 #   probe-wifi     read-only Wi-Fi hardware/bus/driver probe -> WIFI-PROBE.log (no reboot)
 #   reboot         reboot the head unit cleanly (no pinhole)
+#   menu-off       Owner menu off now: boot flag removed, binds undone, home screen restarted (no reboot)
+#   om-menu-off    (stays on the stick) stock home screen while this stick is in: the Owner menu is not
+#                  bound at boot, or taken down when the stick shows up in the first 2 minutes; it
+#                  stays enabled and comes back at the first boot without the stick
 
 usb_root=$1
 if [ -z "$usb_root" ] || [ ! -d "$usb_root" ]; then
@@ -206,6 +210,7 @@ if [ -n "$UNINST_MARK" ]; then
 		# leave them pointing at a missing script. Only the start flags go (on /rw_data, no remount
 		# needed): both units then do nothing at boot. The marker stays for a retry.
 		rm -f /rw_data/om/iap2/autostart /rw_data/om/iap2/once
+		rm -f /rw_data/om/menu/enabled   # the Owner menu is not bound again either
 		echo "addioCable uninstall FAILED at $(date 2>/dev/null): could not remount / read-write - autostart removed (wireless CarPlay stays off from the next boot), boot units and bundle still installed; reinsert the stick to retry." > "$usb_root/UNINSTALL-FAILED.txt" 2>/dev/null
 		log "uninstall: FAILED - mount -o remount,rw / failed; autostart/once removed (units inert), units + bundle kept (UNINSTALL-FAILED.txt), marker kept"
 		exit 1
@@ -218,12 +223,22 @@ if [ -n "$UNINST_MARK" ]; then
 	systemctl daemon-reload 2>/dev/null || true
 	if [ -e /etc/systemd/system/om-iap2-boot.service ] || [ -e /etc/systemd/system/om-hudshim-early.service ]; then
 		rm -f /rw_data/om/iap2/autostart /rw_data/om/iap2/once
+		rm -f /rw_data/om/menu/enabled
 		echo "addioCable uninstall FAILED at $(date 2>/dev/null): the boot units under /etc/systemd/system could not be removed; reinsert the stick to retry." > "$usb_root/UNINSTALL-FAILED.txt" 2>/dev/null
 		log "uninstall: FAILED - boot units still present after rm (read-only /?); bundle left in place, marker kept"
 		ro_root
 		exit 1
 	fi
 	ro_root
+	# the Owner menu (opt-in, /rw_data/om/menu): stop its helper; its binds go with the reboot below
+	rm -f /rw_data/om/menu/enabled
+	[ -f /rw_data/om/menu/om_svc.sh ] && sh /rw_data/om/menu/om_svc.sh stop >/dev/null 2>&1
+	[ -f /rw_data/om/menu/om_ssh.sh ] && sh /rw_data/om/menu/om_ssh.sh stop >/dev/null 2>&1
+	# root's authorized_keys goes only when it is byte-identical to the menu's key (om_ssh stop does
+	# the same; this covers a missing om_ssh.sh)
+	_rh=$(awk -F: '$1=="root"{print $6}' /etc/passwd 2>/dev/null); _rk="${_rh:-/home/root}/.ssh/authorized_keys"
+	[ -f "$_rk" ] && [ -s /rw_data/om/menu/ssh/authorized_keys ] && cmp -s "$_rk" /rw_data/om/menu/ssh/authorized_keys && rm -f "$_rk"
+	rm -rf /rw_data/om/menu /run/om-menu
 	umount -l /app/lib/libCarPlayAppFramework.so 2>/dev/null || true
 	umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
 	rm -rf /rw_data/om/iap2 /rw_data/om/a /rw_data/om/b /rw_data/om/mm /rw_data/om/audio /rw_data/om/history /rw_data/om/flight-last-session
@@ -236,6 +251,35 @@ if [ -n "$UNINST_MARK" ]; then
 	echo "addioCable uninstalled cleanly at $(date 2>/dev/null) - rebooting to stock." > "$usb_root/UNINSTALLED.txt" 2>/dev/null
 	log "uninstall: boot unit + autostart + bundle + logs removed (UNINSTALLED.txt written) - rebooting to stock"
 	{ [ -f "$usb_root/payload.sh.before-carplay" ] && mv -f "$usb_root/payload.sh.before-carplay" "$usb_root/payload.sh" 2>/dev/null || true; reboot_hu; exit 0; }
+fi
+
+# ---- Owner menu off (recovery: a home screen that broke with the menu bound) ----------------
+if [ -f "$usb_root/menu-off" ]; then
+	rm -f /rw_data/om/menu/enabled
+	if [ -f /rw_data/om/iap2/iap2_bridge.sh ] && grep -q '^menu-off)' /rw_data/om/iap2/iap2_bridge.sh 2>/dev/null; then
+		sh /rw_data/om/iap2/iap2_bridge.sh menu-off >/dev/null 2>&1
+		log "menu-off: iap2_bridge.sh menu-off rc=$? (see iap2-bridge-menu-off.log)"
+	else
+		# no bridge with menu support: undo only the binds the menu recorded, then restart the home screen
+		for _s in om_svc.sh om_ssh.sh om_canlog.sh; do
+			[ -f "/rw_data/om/menu/$_s" ] || continue
+			case "$_s" in om_canlog.sh) _a=off ;; *) _a=stop ;; esac
+			sh "/rw_data/om/menu/$_s" "$_a" >/dev/null 2>&1
+		done
+		_mb=0
+		for _t in $(sed '1!G;h;$!d' /run/om-menu/bound 2>/dev/null); do   # reverse bind order: home screen file first
+			case "$_t" in /app/share/AppHomeScreen/*.qml) ;; *) continue ;; esac
+			_n=0; while [ "$_n" -lt 3 ] && grep -q " $_t " /proc/mounts 2>/dev/null; do umount "$_t" 2>/dev/null; _n=$((_n + 1)); done
+			grep -q " $_t " /proc/mounts 2>/dev/null && umount -l "$_t" 2>/dev/null
+			_mb=1
+		done
+		rm -f /run/om-menu/bound
+		if [ "$_mb" = 1 ]; then
+			for _d in /proc/[0-9]*; do [ "$(readlink "$_d/exe" 2>/dev/null)" = /app/bin/AppHomeScreen ] && kill "${_d#/proc/}" 2>/dev/null; done
+		fi
+		log "menu-off: fallback - binds undone ($_mb), home screen restarted"
+	fi
+	mv "$usb_root/menu-off" "$usb_root/menu-off.done" 2>/dev/null
 fi
 
 # Optional read-only reverse-engineering probes (only if placed on the stick).

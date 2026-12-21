@@ -1,0 +1,653 @@
+
+    // ---- MOD owner-menu (Kia Sportage 260319 port) --------------------------------------------
+    // Owner + Logs entries on the last menu page, the Owner page, the Logs page, Run from USB.
+    // Every request to the root helper (om_svc, 127.0.0.1:8771) carries the per-install token that
+    // iap2_bridge.sh menu-on generated on the head unit and baked in here; this file is bound over
+    // the stock one from /rw_data/om/menu/live (0600) and never written to /app.
+    property string omToken: "@OM_TOKEN@"
+    property int ownerItemId: 9001
+    property int logsItemId: 9003
+    property string ownerIcon: "file:///rw_data/om/menu/owner_99.png"
+    property string logsIcon: "file:///rw_data/om/menu/logs_99.png"
+    property string logDir: "file:///rw_data/om"
+    property string runSelectedUrl: ""
+    property string runSelectedName: ""
+    property var ownerEntries: [ { itemID: ownerItemId, label: "Owner", iconN: ownerIcon, iconP: ownerIcon,
+                                   iconF: ownerIcon, iconD: ownerIcon },
+                                 { itemID: logsItemId, label: "Logs", iconN: logsIcon, iconP: logsIcon,
+                                   iconF: logsIcon, iconD: logsIcon } ]
+
+    function svc(path, query)
+    {
+        return "http://127.0.0.1:8771" + path + "?t=" + root.omToken + (query ? ("&" + query) : "")
+    }
+    function svcGet(path, query, done)
+    {
+        var xhr = new XMLHttpRequest()
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState === XMLHttpRequest.DONE)
+                done(xhr.status === 200, "" + xhr.responseText, xhr.status)
+        }
+        try { xhr.open("GET", root.svc(path, query), true); xhr.send(null) }
+        catch (e) { done(false, "error: " + e, -1) }
+    }
+
+    function showPage(p)
+    {
+        ownerPanel.visible = (p === "owner")
+        logsPanel.visible = (p === "logs")
+        if (p === "owner") root.refreshToggles()
+        else root.refreshLogs()
+    }
+
+    // every tap on a menu entry: ours open a page, the others go to the firmware as before
+    function ownerMenuTapped(itemId)
+    {
+        if (itemId === ownerItemId) { ownerPanel.visible = true; root.refreshToggles() }
+        else if (itemId === logsItemId) { logsPanel.visible = true; root.refreshLogs() }
+        else QML_Handler.qmlSendEvtKey(HMIEVENTS.EVT_MAIN_LIST_ITEMCLICKED, itemId)
+    }
+
+    // the firmware's own CarPlay / Phone Projection entry (for the star button's cp_method=home):
+    // found by its icon or label in the page models, then tapped exactly like a finger does
+    function carPlayItemId()
+    {
+        for (var p = 0; p < 3; p++) {
+            var m = getPageDisplayListModel(p)
+            if (!m) continue
+            for (var i = 0; i < m.getCount(); i++) {
+                var it = m.getItem(i)
+                if (!it || it.visible !== true) continue
+                var s = ("" + it.iconN + " " + it.label).toLowerCase()
+                if (s.indexOf("carplay") >= 0 || s.indexOf("projection") >= 0) return it.itemID
+            }
+        }
+        return -1
+    }
+
+    // ---- Logs page ----
+    property string logOpen: ""
+    property int logSelCount: 0
+    function refreshLogs()
+    {
+        var keep = {}
+        for (var i = 0; i < logFiles.count; i++)
+            if (logFiles.get(i).sel) keep[logFiles.get(i).name] = true
+        root.svcGet("/files", "", function(ok, text, status) {
+            logFiles.clear(); root.logSelCount = 0
+            if (!ok) { logsEmpty.text = "(no helper service - status " + status + ")"; return }
+            logsEmpty.text = "(no logs on the head unit)"
+            var lines = text.split("\n")
+            for (var j = 0; j < lines.length; j++) {
+                var w = lines[j].split(" ")
+                if (w.length < 2 || !w[0].length) continue
+                var on = keep[w[0]] === true
+                logFiles.append({ name: w[0], size: parseInt(w[1]), sel: on })
+                if (on) root.logSelCount++
+            }
+            if (root.logOpen.length)
+                for (var k = 0; k < logFiles.count; k++)
+                    if (logFiles.get(k).name === root.logOpen) { root.showLog(root.logOpen, logFiles.get(k).size); return }
+        })
+    }
+    function sizeText(b)
+    {
+        return b < 1024 ? (b + " B") : b < 1048576 ? (Math.round(b / 1024) + " KB")
+             : ((Math.round(b / 104857.6) / 10) + " MB")
+    }
+    function toggleLog(i)
+    {
+        root.deleteArmed = false
+        var on = !logFiles.get(i).sel
+        logFiles.setProperty(i, "sel", on)
+        root.logSelCount += on ? 1 : -1
+    }
+    function selectAllLogs(on)
+    {
+        root.deleteArmed = false
+        for (var i = 0; i < logFiles.count; i++) logFiles.setProperty(i, "sel", on)
+        root.logSelCount = on ? logFiles.count : 0
+    }
+    // read a log straight from /rw_data/om (file://, asynchronous: Qt 5 QML has no synchronous XHR)
+    function showLog(rel, size)
+    {
+        root.logOpen = rel
+        logsTitle.text = rel
+        logsFlick.contentY = 0
+        if (size > 4194304) { logsText.text = "(" + root.sizeText(size) + " - too big to show here; tick it and Export to USB)"; return }
+        var url = root.logDir + "/" + rel
+        logsText.text = "(loading ...)"
+        var xhr = new XMLHttpRequest()
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState === XMLHttpRequest.DONE) {
+                var t = xhr.responseText ? ("" + xhr.responseText) : ""
+                // the last 128 KB on screen (logs grow at the end; a Text item with megabytes stalls the home screen)
+                if (t.length > 131072) {
+                    t = t.substring(t.length - 131072)
+                    var nl = t.indexOf("\n"); if (nl >= 0 && nl < 4096) t = t.substring(nl + 1)
+                    t = "(... the start is cut: only the last 128 KB are shown - tick it and Export to USB for the whole file)\n\n" + t
+                }
+                logsText.text = (xhr.status === 200 || xhr.status === 0)
+                    ? (t.length ? t : "(empty)")
+                    : ("(status " + xhr.status + " reading " + url + ")")
+                logsFlick.contentY = 0
+            }
+        }
+        try { xhr.open("GET", url, true); xhr.send(null) }
+        catch (e) { logsText.text = "(error reading " + url + ": " + e + ")" }
+    }
+    function selectedLogs()
+    {
+        var names = []
+        for (var i = 0; i < logFiles.count; i++)
+            if (logFiles.get(i).sel) names.push(logFiles.get(i).name)
+        return names
+    }
+    function exportLogs()
+    {
+        var names = root.selectedLogs()
+        exportStatus.text = "Exporting " + (names.length ? names.length + " file(s)" : "all") + " to USB ..."
+        root.svcGet("/exportlog", names.length ? ("b64=" + Qt.btoa(names.join("\n") + "\n")) : "", function(ok, text, status) {
+            exportStatus.text = ok ? text.replace(/\s+$/, "") : ("export failed (status " + status + ")")
+        })
+    }
+    property bool deleteArmed: false
+    function deleteTapped()
+    {
+        var names = root.selectedLogs()
+        if (!root.deleteArmed) {
+            root.deleteArmed = true; deleteDisarm.restart()
+            exportStatus.text = names.length ? ("Tap again to delete " + names.length + " file(s)")
+                                             : "Tap again to clear the menu's logs (CarPlay logs are kept)"
+            return
+        }
+        root.deleteArmed = false; deleteDisarm.stop()
+        exportStatus.text = names.length ? "Deleting ..." : "Clearing ..."
+        var done = function(ok, text, status) {
+            exportStatus.text = ok ? text.replace(/\s+$/, "") : ("delete failed (status " + status + ")")
+            if (!names.length || names.indexOf(root.logOpen) >= 0) {
+                root.logOpen = ""; logsTitle.text = "/rw_data/om"; logsText.text = "(select a file on the left)"
+            }
+            root.refreshLogs()
+        }
+        if (names.length) root.svcGet("/deletelog", "b64=" + Qt.btoa(names.join("\n") + "\n"), done)
+        else root.svcGet("/clearlogs", "", done)
+    }
+
+    // ---- Run from USB ----
+    function openRunPanel()
+    {
+        runPanel.visible = true
+        root.runSelectedUrl = ""; root.runSelectedName = ""; runStatus.text = ""
+        root.svcGet("/usbpath", "", function(ok, text, status) {
+            var p = ok ? text.replace(/\s+$/, "") : ""
+            runFolder.folder = p.length ? ("file://" + p) : "file:///media/usb"
+        })
+    }
+    function runFile(fileUrl)
+    {
+        var u = "" + fileUrl
+        runStatus.text = "Running " + u.substring(u.lastIndexOf("/") + 1) + " ..."
+        root.svcGet("/runfile", "b64=" + Qt.btoa(u), function(ok, text, status) {
+            runStatus.text = ok ? text : ("run refused or failed (status " + status + "): " + text)
+        })
+    }
+
+    // ---- Owner page state: one read fills every switch ----
+    property bool cpRunning: false
+    property bool cpBootOn: false
+    property bool noticeOn: false
+    property bool sshOn: false
+    property string sshNet: ""
+    property bool canlogOn: false
+    property bool starOn: false
+    property bool starShort: false
+    property bool starLong: false
+    property bool stateSeen: false
+    function refreshToggles()
+    {
+        root.svcGet("/state", "", function(ok, text, status) {
+            if (!ok) { if (status === 403) ownerStatus.text = "helper service refused the request (token) - run menu-on again"; return }
+            var st = {}
+            var w = text.replace(/\s+$/, "").split(" ")
+            for (var i = 0; i < w.length; i++) { var e = w[i].indexOf("="); if (e > 0) st[w[i].substring(0, e)] = w[i].substring(e + 1) }
+            if (st["autostart"] === undefined) return
+            root.stateSeen = true
+            root.cpRunning = st["carplay"] === "on"
+            root.cpBootOn = st["autostart"] === "on"
+            root.noticeOn = st["notice"] === "on"
+            root.sshOn = st["ssh"] === "on"
+            root.sshNet = st["sshnet"] ? st["sshnet"] : ""
+            root.canlogOn = st["canlog"] === "on"
+            root.starOn = st["star"] === "on"
+            root.starShort = st["short"] === "on"
+            root.starLong = st["long"] === "on"
+            if (root.starOn) root.starWait(-1)
+        })
+    }
+    Timer { interval: 5000; repeat: true; triggeredOnStart: true; running: !root.stateSeen; onTriggered: root.refreshToggles() }
+    function ownerCall(path, query, label)
+    {
+        ownerStatus.text = label + " ..."
+        root.svcGet(path, query, function(ok, text, status) {
+            ownerStatus.text = ok ? (text.length ? text.replace(/\s+$/, "") : (label + " sent"))
+                                  : (label + ": no helper service (status " + status + ")")
+        })
+    }
+
+    // ---- star button: what the home screen does itself (pp_method=owner, cp_method=home) ----
+    // one request at a time waits at the service for the next such press (answered at a press or
+    // after ~24 s); "-1" answers at once (a home screen that was just loaded acts on a press <= 3 s old)
+    property bool starWaiting: false
+    property double starAt: 0
+    function starWait(n)
+    {
+        if (root.starWaiting && n < 0) return
+        root.starWaiting = true
+        root.svcGet("/starkey", "wait=" + n, function(ok, text, status) {
+            root.starWaiting = false
+            if (!root.starOn) return
+            var w = text.replace(/\s+$/, "").split(" ")
+            var c = parseInt(w[0]), age = parseInt(w[1]), kind = w.length > 2 ? w[2] : "none"
+            if (!ok || isNaN(c)) { starRetry.restart(); return }
+            if (n >= 0 ? c !== n : (c > 0 && age >= 0 && age <= 3)) {
+                if (kind === "owner") root.openOwnerFromStar()
+                else if (kind === "carplay") {
+                    var id = root.carPlayItemId()
+                    if (id >= 0) QML_Handler.qmlSendEvtKey(HMIEVENTS.EVT_MAIN_LIST_ITEMCLICKED, id)
+                }
+            }
+            root.starNext = c
+            starRepoll.restart()     // at least 1 s between polls, whatever the service answers
+        })
+    }
+    property int starNext: -1
+    Timer { id: starRepoll; interval: 1000; onTriggered: if (root.starOn) root.starWait(root.starNext) }
+    Timer { id: starRetry; interval: 5000; onTriggered: if (root.starOn) root.starWait(-1) }
+    function openOwnerFromStar()
+    {
+        root.starAt = Date.now()
+        logsPanel.visible = false; runPanel.visible = false
+        ownerPanel.visible = true
+        root.refreshToggles()
+    }
+    function starHold() { return Date.now() - root.starAt < 3000 }
+    Connections { target: homepage; onCurrentIndexChanged: if (!root.starHold()) { ownerPanel.visible = false; logsPanel.visible = false; runPanel.visible = false } }
+    onVisibleChanged: if (!visible && !root.starHold()) { ownerPanel.visible = false; logsPanel.visible = false; runPanel.visible = false }
+
+    // a sliding switch row: label, ON/OFF, track; `on` and the click come from the user
+    Component {
+        id: omSwitchTrack
+        Rectangle {
+            property bool on: false
+            width: 72; height: 34; radius: 17
+            color: on ? "#27c08a" : "#3a3f4a"
+            Behavior on color { ColorAnimation { duration: 140 } }
+            Rectangle { width: 28; height: 28; radius: 14; color: "#ffffff"; y: 3
+                        x: parent.on ? parent.width - width - 3 : 3
+                        Behavior on x { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } } }
+        }
+    }
+
+    Rectangle {
+        id: ownerPanel
+        visible: false
+        z: 1000
+        anchors.fill: parent
+        color: "#07090b"
+        MouseArea { anchors.fill: parent }          // swallow touches to the menu beneath
+
+        Image { x: 64; y: 104; width: 64; height: 64; source: root.ownerIcon }
+        Text { x: 148; y: 104; color: "#f2f4f6"; font.pixelSize: 50; font.bold: true; text: "Owner" }
+        Text { x: 150; y: 164; color: "#7b818a"; font.pixelSize: 26; text: "Wireless CarPlay, star button & diagnostics" }
+        Rectangle {
+            x: 1316; y: 108; width: 384; height: 64; radius: 12
+            color: "#14161b"; border.width: 1; border.color: "#2d313a"
+            Rectangle { x: 4; y: 4; width: 184; height: 56; radius: 9; color: "#27c08a"
+                        Text { anchors.centerIn: parent; font.pixelSize: 30; font.bold: true; color: "#06130d"; text: "Owner" } }
+            Rectangle { x: 192; y: 4; width: 184; height: 56; radius: 9; color: swLogs.pressed ? "#2a6f8f" : "transparent"
+                        Text { anchors.centerIn: parent; font.pixelSize: 30; color: "#e6e8ea"; text: "Logs" }
+                        MouseArea { id: swLogs; anchors.fill: parent; onClicked: root.showPage("logs") } }
+        }
+        Rectangle {
+            x: 1716; y: 108; width: 140; height: 64; radius: 12
+            color: backArea.pressed ? "#2a6f8f" : "#1b1e25"; border.width: 1; border.color: "#2d313a"
+            Text { anchors.centerIn: parent; color: "#e6e8ea"; font.pixelSize: 30; text: "Back" }
+            MouseArea { id: backArea; anchors.fill: parent; onClicked: ownerPanel.visible = false }
+        }
+
+        Flickable {
+            id: ownerCards
+            x: 64; y: 214; width: 1792; height: 360; clip: true
+            contentWidth: cardsRow.width; contentHeight: height
+            flickableDirection: Flickable.HorizontalFlick
+            Row {
+                id: cardsRow
+                spacing: 24
+                // --- card: wireless CarPlay (addioCable's iap2_bridge.sh) ---
+                Rectangle {
+                    width: 600; height: 360; radius: 18
+                    color: "#15171d"; border.width: 1; border.color: "#262a33"
+                    Text { x: 28; y: 24; color: "#8a9099"; font.pixelSize: 24; font.letterSpacing: 2; text: "WIRELESS CARPLAY" }
+                    Text { x: 28; y: 60; color: root.cpRunning ? "#64e3c6" : "#cfd3d8"; font.pixelSize: 22
+                           text: root.cpRunning ? "Bridge running" : "Bridge not running" }
+                    Rectangle {
+                        x: 28; y: 98; width: 176; height: 64; radius: 12
+                        color: cpOnArea.pressed ? "#1f9e71" : "#27c08a"
+                        Text { anchors.centerIn: parent; color: "#06130d"; font.pixelSize: 26; font.bold: true; text: "Start" }
+                        MouseArea { id: cpOnArea; anchors.fill: parent; onClicked: root.ownerCall("/carplay", "op=on", "Wireless CarPlay") }
+                    }
+                    Rectangle {
+                        x: 212; y: 98; width: 176; height: 64; radius: 12
+                        color: cpStArea.pressed ? "#2a6f8f" : "#1f222a"; border.width: 1; border.color: "#2d313a"
+                        Text { anchors.centerIn: parent; color: "#e6e8ea"; font.pixelSize: 24; text: "Status \u2192 Logs" }
+                        MouseArea { id: cpStArea; anchors.fill: parent; onClicked: root.ownerCall("/carplay", "op=status", "CarPlay status") }
+                    }
+                    Rectangle {
+                        x: 396; y: 98; width: 176; height: 64; radius: 12
+                        color: cpOffArea.pressed ? "#3a2024" : "#20232a"; border.width: 1; border.color: "#50343a"
+                        Text { anchors.centerIn: parent; color: "#ff6b6b"; font.pixelSize: 24; font.bold: true; text: "Stop" }
+                        MouseArea { id: cpOffArea; anchors.fill: parent; onClicked: root.ownerCall("/carplay", "op=off", "Wireless CarPlay off") }
+                    }
+                    Rectangle {
+                        x: 28; y: 180; width: 544; height: 60; radius: 12
+                        color: bootRowArea.pressed ? "#1b1e25" : "#17191f"; border.width: 1; border.color: "#262a33"
+                        Text { x: 22; anchors.verticalCenter: parent.verticalCenter; color: "#cfd3d8"; font.pixelSize: 24; text: "Start at boot" }
+                        Loader { anchors.right: parent.right; anchors.rightMargin: 18; anchors.verticalCenter: parent.verticalCenter
+                                 sourceComponent: omSwitchTrack; onLoaded: item.on = Qt.binding(function() { return root.cpBootOn }) }
+                        MouseArea { id: bootRowArea; anchors.fill: parent
+                            onClicked: { root.cpBootOn = !root.cpBootOn
+                                         root.ownerCall("/carplay", root.cpBootOn ? "op=autostart1" : "op=autostart0", "Start at boot") } }
+                    }
+                    Rectangle {
+                        x: 28; y: 252; width: 544; height: 60; radius: 12
+                        color: noticeRowArea.pressed ? "#1b1e25" : "#17191f"; border.width: 1; border.color: "#262a33"
+                        Text { x: 22; anchors.verticalCenter: parent.verticalCenter; color: "#cfd3d8"; font.pixelSize: 24; text: "Auto-confirm start-up notice" }
+                        Loader { anchors.right: parent.right; anchors.rightMargin: 18; anchors.verticalCenter: parent.verticalCenter
+                                 sourceComponent: omSwitchTrack; onLoaded: item.on = Qt.binding(function() { return root.noticeOn }) }
+                        MouseArea { id: noticeRowArea; anchors.fill: parent
+                            onClicked: { root.noticeOn = !root.noticeOn
+                                         root.ownerCall("/notice", root.noticeOn ? "on=1" : "on=0", "Start-up notice") } }
+                    }
+                    Text { x: 28; y: 322; color: "#8a9099"; font.pixelSize: 19; text: "Both switches apply at the next boot." }
+                }
+                // --- card: the star button (om_starkey.sh; all off until verified on this car) ---
+                Rectangle {
+                    width: 560; height: 360; radius: 18
+                    color: "#15171d"; border.width: 1; border.color: "#262a33"
+                    Text { x: 28; y: 24; color: "#8a9099"; font.pixelSize: 24; font.letterSpacing: 2; text: "STAR BUTTON \u2606" }
+                    Repeater {
+                        model: [ { k: "star",  label: "Star button" },
+                                 { k: "short", label: "Short press: play / pause" },
+                                 { k: "long",  label: "Long press: open CarPlay" } ]
+                        Rectangle {
+                            property bool on: modelData.k === "star" ? root.starOn : modelData.k === "short" ? root.starShort : root.starLong
+                            x: 28; y: 70 + index * 70; width: 504; height: 60; radius: 12
+                            opacity: (modelData.k === "star" || root.starOn) ? 1.0 : 0.5
+                            color: skRowArea.pressed ? "#1b1e25" : "#17191f"; border.width: 1; border.color: "#262a33"
+                            Text { x: 22; anchors.verticalCenter: parent.verticalCenter; color: "#cfd3d8"; font.pixelSize: 24; text: modelData.label }
+                            Loader { id: skTrack; anchors.right: parent.right; anchors.rightMargin: 18; anchors.verticalCenter: parent.verticalCenter
+                                     sourceComponent: omSwitchTrack }
+                            onOnChanged: if (skTrack.item) skTrack.item.on = on
+                            Component.onCompleted: if (skTrack.item) skTrack.item.on = on
+                            MouseArea { id: skRowArea; anchors.fill: parent
+                                onClicked: {
+                                    var v = !parent.on
+                                    if (modelData.k === "star") { root.starOn = v; if (v) root.starWait(-1) }
+                                    else if (modelData.k === "short") root.starShort = v
+                                    else root.starLong = v
+                                    var s = modelData.k === "star" ? (v ? "on" : "off") : (modelData.k + (v ? "_on" : "_off"))
+                                    root.ownerCall("/starkey", "set=" + s, modelData.label)
+                                }
+                            }
+                        }
+                    }
+                    Text { x: 28; y: 284; width: 504; wrapMode: Text.WordWrap; color: "#8a9099"; font.pixelSize: 19
+                           text: "Long press = held about 1 s. Check the key codes on this car first (PORT-260319.md)." }
+                }
+                // --- card: connectivity ---
+                Rectangle {
+                    width: 470; height: 360; radius: 18
+                    color: "#15171d"; border.width: 1; border.color: "#262a33"
+                    Text { x: 28; y: 24; color: "#8a9099"; font.pixelSize: 24; font.letterSpacing: 2; text: "CONNECTIVITY" }
+                    Text { x: 28; y: 66; width: 414; wrapMode: Text.WordWrap; color: "#cfd3d8"; font.pixelSize: 22
+                           text: "Root SSH (key only) on the wireless CarPlay network." }
+                    Rectangle {
+                        x: 28; y: 150; width: 414; height: 60; radius: 12
+                        color: sshRowArea.pressed ? "#1b1e25" : "#17191f"; border.width: 1; border.color: "#262a33"
+                        Text { x: 22; anchors.verticalCenter: parent.verticalCenter; color: "#cfd3d8"; font.pixelSize: 24; text: "SSH over Wi-Fi" }
+                        Loader { anchors.right: parent.right; anchors.rightMargin: 18; anchors.verticalCenter: parent.verticalCenter
+                                 sourceComponent: omSwitchTrack; onLoaded: item.on = Qt.binding(function() { return root.sshOn }) }
+                        Timer { id: sshRecheck; interval: 6000; onTriggered: root.refreshToggles() }
+                        MouseArea { id: sshRowArea; anchors.fill: parent
+                            onClicked: { root.sshOn = !root.sshOn
+                                         root.ownerCall("/ssh", root.sshOn ? "on=1" : "on=0", "SSH " + (root.sshOn ? "on" : "off"))
+                                         sshRecheck.restart() } }
+                    }
+                    Text { x: 28; y: 228; width: 414; color: "#9fe6d6"; font.pixelSize: 21; wrapMode: Text.WordWrap; visible: root.sshOn
+                           text: { var p = root.sshNet.split("|")
+                                   return (p.length >= 3 && p[1] !== "-") ? ("Wi-Fi " + p[0] + "\nssh -p 2222 root@" + p[1]) : "starting ... (Logs > menu/log/om_ssh.log)" } }
+                }
+                // --- card: diagnostics (listen-only CAN log from the DLT trace) ---
+                Rectangle {
+                    width: 500; height: 360; radius: 18
+                    color: "#15171d"; border.width: 1; border.color: "#262a33"
+                    Text { x: 28; y: 24; color: "#8a9099"; font.pixelSize: 24; font.letterSpacing: 2; text: "DIAGNOSTICS" }
+                    Rectangle {
+                        x: 28; y: 72; width: 444; height: 70; radius: 12
+                        color: clRowArea.pressed ? "#1b1e25" : "#17191f"; border.width: 1; border.color: "#262a33"
+                        Text { x: 22; anchors.verticalCenter: parent.verticalCenter; color: "#cfd3d8"; font.pixelSize: 26; text: "CAN logging" }
+                        Loader { anchors.right: parent.right; anchors.rightMargin: 18; anchors.verticalCenter: parent.verticalCenter
+                                 sourceComponent: omSwitchTrack; onLoaded: item.on = Qt.binding(function() { return root.canlogOn }) }
+                        MouseArea { id: clRowArea; anchors.fill: parent
+                            onClicked: { root.canlogOn = !root.canlogOn
+                                         root.ownerCall("/canlog", root.canlogOn ? "on=1" : "on=0", "CAN logging " + (root.canlogOn ? "on" : "off")) } }
+                    }
+                    Text { x: 28; y: 156; width: 444; wrapMode: Text.WordWrap; color: "#8a9099"; font.pixelSize: 21
+                           text: "Listen-only: reads the head unit's own DLT trace. Nothing is sent to the car." }
+                    Rectangle {
+                        x: 28; y: 256; width: 444; height: 72; radius: 12
+                        color: logsBtnArea.pressed ? "#2a6f8f" : "#1f222a"; border.width: 1; border.color: "#2d313a"
+                        Text { anchors.centerIn: parent; color: "#9fe6d6"; font.pixelSize: 28; text: "Open Logs \u2192" }
+                        MouseArea { id: logsBtnArea; anchors.fill: parent; onClicked: root.showPage("logs") }
+                    }
+                }
+                // --- card: run from USB ---
+                Rectangle {
+                    width: 470; height: 360; radius: 18
+                    color: "#15171d"; border.width: 1; border.color: "#262a33"
+                    Text { x: 28; y: 24; color: "#8a9099"; font.pixelSize: 24; font.letterSpacing: 2; text: "RUN FROM USB" }
+                    Text { x: 28; y: 66; width: 414; wrapMode: Text.WordWrap; color: "#cfd3d8"; font.pixelSize: 22
+                           text: "Run a script or binary from the USB stick as root. Output \u2192 Logs." }
+                    Rectangle {
+                        x: 28; y: 176; width: 414; height: 92; radius: 12
+                        color: usbRunArea.pressed ? "#1f9e71" : "#27c08a"
+                        Text { anchors.centerIn: parent; color: "#06130d"; font.pixelSize: 30; font.bold: true; text: "Browse USB \u2192" }
+                        MouseArea { id: usbRunArea; anchors.fill: parent; onClicked: root.openRunPanel() }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            x: 64; y: 584; width: 1792; height: 6; radius: 3; color: "#15181e"
+            Rectangle { height: 6; radius: 3; color: "#3a4049"
+                        width: Math.max(60, parent.width * ownerCards.visibleArea.widthRatio)
+                        x: parent.width * ownerCards.visibleArea.xPosition }
+        }
+        Text { id: ownerStatus; x: 64; y: 606; width: 1792; elide: Text.ElideRight; textFormat: Text.PlainText
+               color: "#64e3c6"; font.pixelSize: 28; text: "" }
+    }
+    Rectangle {
+        id: logsPanel
+        visible: false
+        z: 1002
+        anchors.fill: parent
+        color: "#0a0b0e"
+        MouseArea { anchors.fill: parent }
+        Text { x: 60; y: 100; color: "#64e3c6"; font.pixelSize: 46; font.bold: true; text: "Logs" }
+        Text { id: logsTitle; x: 210; y: 114; width: 1080; elide: Text.ElideRight
+               color: "#9aa0a6"; font.pixelSize: 30; text: "/rw_data/om" }
+        Rectangle {
+            x: 1316; y: 94; width: 384; height: 64; radius: 12
+            color: "#14161b"; border.width: 1; border.color: "#2d313a"
+            Rectangle { x: 4; y: 4; width: 184; height: 56; radius: 9; color: swOwner.pressed ? "#2a6f8f" : "transparent"
+                        Text { anchors.centerIn: parent; font.pixelSize: 30; color: "#e6e8ea"; text: "Owner" }
+                        MouseArea { id: swOwner; anchors.fill: parent; onClicked: root.showPage("owner") } }
+            Rectangle { x: 192; y: 4; width: 184; height: 56; radius: 9; color: "#27c08a"
+                        Text { anchors.centerIn: parent; font.pixelSize: 30; font.bold: true; color: "#06130d"; text: "Logs" } }
+        }
+        ListModel { id: logFiles }
+        Rectangle {
+            x: 60; y: 162; width: 600; height: 420; radius: 10; color: "#141619"
+            ListView {
+                id: logsList
+                anchors.fill: parent; anchors.margins: 8; clip: true
+                model: logFiles
+                delegate: Rectangle {
+                    width: logsList.width; height: 56
+                    color: logItemArea.pressed ? "#2a6f8f" : (name === root.logOpen ? "#1d2a31" : "transparent")
+                    Rectangle {
+                        width: 64; height: parent.height; color: "transparent"
+                        Rectangle { anchors.centerIn: parent; width: 34; height: 34; radius: 6
+                                    color: sel ? "#27c08a" : "transparent"; border.width: 2
+                                    border.color: sel ? "#27c08a" : "#5a606b" }
+                        MouseArea { anchors.fill: parent; onClicked: root.toggleLog(index) }
+                    }
+                    Text { anchors.verticalCenter: parent.verticalCenter; x: 68; width: parent.width - 68 - 112
+                           color: "#e6e8ea"; font.pixelSize: 24; font.family: "monospace"; elide: Text.ElideMiddle; text: name }
+                    Text { anchors.verticalCenter: parent.verticalCenter; anchors.right: parent.right; anchors.rightMargin: 8
+                           width: 104; horizontalAlignment: Text.AlignRight; color: "#8a9099"; font.pixelSize: 20; text: root.sizeText(size) }
+                    MouseArea { id: logItemArea; x: 64; width: parent.width - 64; height: parent.height
+                                onClicked: root.showLog(name, size) }
+                }
+                Text { id: logsEmpty; anchors.centerIn: parent; visible: logsList.count === 0
+                       color: "#6b7177"; font.pixelSize: 28; text: "(no logs on the head unit)" }
+            }
+        }
+        Rectangle {
+            x: 680; y: 162; width: 1180; height: 420; radius: 10; color: "#141619"
+            Flickable {
+                id: logsFlick
+                anchors.fill: parent; anchors.margins: 12; clip: true
+                contentWidth: width; contentHeight: logsText.paintedHeight
+                Text { id: logsText; width: parent.width; color: "#cfd3d6"; font.pixelSize: 24; textFormat: Text.PlainText
+                       font.family: "monospace"; wrapMode: Text.WrapAnywhere; text: "(select a file on the left)" }
+            }
+        }
+        Rectangle {
+            x: 60; y: 606; width: 160; height: 80; radius: 12
+            color: logBackArea.pressed ? "#2a6f8f" : "#24262b"
+            Text { anchors.centerIn: parent; color: "#e6e8ea"; font.pixelSize: 32; text: "Back" }
+            MouseArea { id: logBackArea; anchors.fill: parent; onClicked: logsPanel.visible = false }
+        }
+        Rectangle {
+            x: 236; y: 606; width: 170; height: 80; radius: 12
+            color: logRefreshArea.pressed ? "#2a6f8f" : "#24262b"
+            Text { anchors.centerIn: parent; color: "#e6e8ea"; font.pixelSize: 32; text: "Refresh" }
+            MouseArea { id: logRefreshArea; anchors.fill: parent; onClicked: root.refreshLogs() }
+        }
+        Rectangle {
+            x: 422; y: 606; width: 190; height: 80; radius: 12
+            property bool all: logFiles.count > 0 && root.logSelCount === logFiles.count
+            color: logSelArea.pressed ? "#2a6f8f" : "#24262b"
+            Text { anchors.centerIn: parent; color: "#e6e8ea"; font.pixelSize: 28; text: parent.all ? "Tick none" : "Tick all" }
+            MouseArea { id: logSelArea; anchors.fill: parent; onClicked: root.selectAllLogs(!parent.all) }
+        }
+        Rectangle {
+            x: 628; y: 606; width: 300; height: 80; radius: 12
+            color: logExportArea.pressed ? "#1f9e71" : "#27c08a"
+            Text { anchors.centerIn: parent; color: "#06130d"; font.pixelSize: 30; font.bold: true
+                   text: (root.logSelCount > 0 ? "Export " + root.logSelCount : "Export all") + " \u2192 USB" }
+            MouseArea { id: logExportArea; anchors.fill: parent; onClicked: root.exportLogs() }
+        }
+        Timer { id: deleteDisarm; interval: 4000
+                onTriggered: { if (root.deleteArmed) { root.deleteArmed = false; exportStatus.text = "" } } }
+        Rectangle {
+            x: 944; y: 606; width: 190; height: 80; radius: 12
+            color: clearLogsArea.pressed || root.deleteArmed ? "#8f2a2a" : "#3a2326"; border.width: 1; border.color: "#5a2d31"
+            Text { anchors.centerIn: parent; color: "#f3c9cc"; font.pixelSize: 28; font.bold: root.deleteArmed
+                   text: root.deleteArmed ? "Tap again" : root.logSelCount > 0 ? ("Delete " + root.logSelCount) : "Clear logs" }
+            MouseArea { id: clearLogsArea; anchors.fill: parent; onClicked: root.deleteTapped() }
+        }
+        Text { id: exportStatus; x: 1150; y: 606; width: 710; height: 80; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+               maximumLineCount: 2; elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
+               color: "#64e3c6"; font.pixelSize: 24; text: "" }
+    }
+    Rectangle {
+        id: runPanel
+        visible: false
+        z: 1004
+        anchors.fill: parent
+        color: "#0a0b0e"
+        MouseArea { anchors.fill: parent }
+        Text { x: 60; y: 92; color: "#64e3c6"; font.pixelSize: 46; font.bold: true; text: "Run from USB" }
+        Text { x: 60; y: 156; width: 1300; elide: Text.ElideMiddle
+               color: "#9aa0a6"; font.pixelSize: 26; font.family: "monospace"
+               text: { var f = "" + runFolder.folder; return f.indexOf("file://") === 0 ? f.substring(7) : f } }
+        Rectangle {
+            x: 60; y: 200; width: 1100; height: 360; radius: 10; color: "#141619"
+            ListView {
+                id: runList
+                anchors.fill: parent; anchors.margins: 8; clip: true
+                model: FolderListModel {
+                    id: runFolder
+                    folder: "file:///media/usb"
+                    showDirs: true; showDirsFirst: true; showDotAndDotDot: false
+                    sortField: FolderListModel.Name
+                }
+                delegate: Rectangle {
+                    width: runList.width; height: 56
+                    color: ("" + fileURL) === root.runSelectedUrl ? "#27c08a" : (runItemArea.pressed ? "#2a6f8f" : "transparent")
+                    Text { anchors.verticalCenter: parent.verticalCenter; x: 10
+                           color: ("" + fileURL) === root.runSelectedUrl ? "#06130d" : "#e6e8ea"
+                           font.pixelSize: 28; font.family: "monospace"; width: parent.width - 20; elide: Text.ElideRight
+                           text: fileIsDir ? (fileName + "/") : fileName }
+                    MouseArea { id: runItemArea; anchors.fill: parent
+                        onClicked: {
+                            if (fileIsDir) { runFolder.folder = fileURL; root.runSelectedUrl = ""; root.runSelectedName = "" }
+                            else { root.runSelectedUrl = "" + fileURL; root.runSelectedName = fileName }
+                        } }
+                }
+                Text { anchors.centerIn: parent; visible: runList.count === 0
+                       color: "#6b7177"; font.pixelSize: 28; text: "(no files \u2014 is a USB stick inserted?)" }
+            }
+        }
+        Rectangle {
+            x: 1200; y: 200; width: 640; height: 360; radius: 10; color: "#141619"
+            Text { x: 28; y: 24; color: "#8a9099"; font.pixelSize: 22; font.letterSpacing: 2; text: "SELECTED" }
+            Text { x: 28; y: 62; width: 584; wrapMode: Text.WrapAnywhere; maximumLineCount: 3; elide: Text.ElideRight
+                   color: "#e6e8ea"; font.pixelSize: 28; font.family: "monospace"
+                   text: root.runSelectedName === "" ? "(tap a file on the left)" : root.runSelectedName }
+            Rectangle {
+                x: 28; y: 236; width: 584; height: 96; radius: 12
+                opacity: root.runSelectedUrl !== "" ? 1.0 : 0.4
+                color: runGoArea.pressed ? "#1f9e71" : "#27c08a"
+                Text { anchors.centerIn: parent; color: "#06130d"; font.pixelSize: 34; font.bold: true; text: "Run as root" }
+                MouseArea { id: runGoArea; anchors.fill: parent; enabled: root.runSelectedUrl !== ""
+                            onClicked: root.runFile(root.runSelectedUrl) }
+            }
+        }
+        Rectangle {
+            x: 60; y: 600; width: 200; height: 80; radius: 12
+            color: runBackArea.pressed ? "#2a6f8f" : "#24262b"
+            Text { anchors.centerIn: parent; color: "#e6e8ea"; font.pixelSize: 34; text: "Back" }
+            MouseArea { id: runBackArea; anchors.fill: parent; onClicked: runPanel.visible = false }
+        }
+        Rectangle {
+            x: 280; y: 600; width: 200; height: 80; radius: 12
+            color: runUpArea.pressed ? "#2a6f8f" : "#24262b"
+            Text { anchors.centerIn: parent; color: "#e6e8ea"; font.pixelSize: 34; text: "Up" }
+            MouseArea { id: runUpArea; anchors.fill: parent
+                onClicked: { runFolder.folder = runFolder.parentFolder; root.runSelectedUrl = ""; root.runSelectedName = "" } }
+        }
+        Rectangle {
+            x: 500; y: 600; width: 200; height: 80; radius: 12
+            color: runRefreshArea.pressed ? "#2a6f8f" : "#24262b"
+            Text { anchors.centerIn: parent; color: "#e6e8ea"; font.pixelSize: 34; text: "Refresh" }
+            MouseArea { id: runRefreshArea; anchors.fill: parent
+                onClicked: { var f = runFolder.folder; runFolder.folder = ""; runFolder.folder = f } }
+        }
+        Text { id: runStatus; x: 720; y: 622; width: 1120; elide: Text.ElideRight; textFormat: Text.PlainText
+               color: "#64e3c6"; font.pixelSize: 28; text: "" }
+    }
+    // ---- end MOD ----------------------------------------------------------------------------
