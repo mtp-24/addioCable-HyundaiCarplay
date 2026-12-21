@@ -572,6 +572,28 @@ App::micommanager, off and reboot give stock. The VM's nav sends no cluster fram
 out itself is only desk-tested (`hudshim/test/run.sh`). Scripts: hud_shim.sh 74b5bc7f,
 hud_shim_off.sh ae8d72fa, libhudshim.so 3f662464.
 
+**Census (opt-in, to set the id lists from facts):** if `/rw_data/om/iap2/hudcensus` exists when
+micommanager starts (read once at load), the shim also counts every UART frame micommanager writes,
+per id and kind (`can` = `AA 04 00`, `tp` = `AA 04 03`, `msg` = any other whole frame, id `cat:op`)
+and per state (`own` = the flag fresh, `free` = not), and rewrites `/rw_data/om/hud-census.txt`
+(0644, `.new` + rename, under 64 KiB) every 30 s at most - the first time 30 s after load, and only
+after the UART write in hand has returned (counting before it is memory only; its lock is never
+waited on: after 128 busy tries that write is left uncounted, `missed` in the header). With the file empty (or any other content)
+filtering goes on as usual and `dropped` counts what was left out; with first line `record-only`
+nothing at all is left out and the column is `would_drop` (what the filter would have left out).
+File: header lines `# hud-census pid P uptime_s S mode filter|record-only state own|free|-
+profile 3gen|2d|- marker_2d yes|no every_s 30`, `# writes .. frames .. unparsed_writes ..
+unparsed_bytes .. ids .. ids_not_kept .. missed ..`, the filter lists, `# timeline` with up to 64
+`T <s> own|free <profile>` transitions (before the rows, so a cut never shortens it), a column line; then one row per id
+(can/tp by id, msg last): `id kind own_count free_count dropped|would_drop` then for own and for
+free `first_s last_s distinct first_payload last_payload` (seconds since load; distinct up to 16,
+`16+` past that; payload = the CAN data / TP bytes, first 16, hex, `.` if empty; `- - - - -` = not
+seen in that state). Writes
+under 5 bytes never reach the parser and are not counted; frames the caller sends again after a
+short write are counted again (ids up to 384, rows past 60 KiB are cut with a `# truncated` note); iap2bt's own UART frames are not seen
+(it writes the UART itself). Off = no file, one branch per path. Desk test: `hudshim/test/run.sh`
+(census.c: off/on byte-identical output, no file at start-up, counts, interval, record-only).
+
 **To pick it back up:** start with the Open points above. Every
 change: `cargo test`, `test/e2e.sh` (34 checks), `cpaac/test/run.sh`, `make_trip.sh`,
 `build_deploy.py`, then the VM gate in `../owner-menu/RUNBOOK.md` before it goes to the car.
