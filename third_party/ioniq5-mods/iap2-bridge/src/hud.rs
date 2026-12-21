@@ -19,7 +19,9 @@
 //!     F4 00 <destination>, F0 <street> 00 00, F2 <count> <3 HUD codes> <street> 00 00 00
 //!   lanes, 0x680 + 0x681: F1 <count> 00 <colour per lane> ... <underlay, overlay arrow per lane>
 //! While guiding, the flag file `own` is touched every second: libhudshim.so (hudshim/) in
-//! micommanager then leaves the built-in nav's own frames for these ids out of the UART.
+//! micommanager then leaves the built-in nav's own frames for these ids out of the UART. With
+//! profile 2d the marker `<own>.2d` sits next to it, and the shim leaves out the 2D (Inster) ids
+//! (0x115/0x123/0x1E7/0x1E8/0x507/0x3CA, TP 0x49B/0x4E1/0x4CF) instead - never both lists.
 //! 0x0C7 and 0x4ED are never sent: at a route start the built-in nav sends the charger "station
 //! event" there, which can request battery pre-conditioning.
 
@@ -77,6 +79,13 @@ impl Profile {
             Profile::Classic2D => 0x49B,
         }
     }
+
+    fn blank_dest(self) -> &'static [u8] {
+        match self {
+            Profile::Gen3 => &BLANK_DEST,
+            Profile::Classic2D => &BLANK_DEST_2D,
+        }
+    }
 }
 
 /// Auto-detect cluster profile from explicit config, VBTConfig vehicle name, or live /proc cmdlines.
@@ -106,7 +115,7 @@ pub fn detect_profile(setting: &str, car_name: &str) -> (Profile, &'static str) 
                 return (Profile::Classic2D, "auto: CANService CAN_TYPE=4");
             }
             if (exe.ends_with("/AppNavi") || exe.ends_with("/AppProjection") || exe.ends_with("/AppHomeScreen"))
-                && args.iter().any(|&a| a == "-vv:85")
+                && args.iter().any(|&a| a == "-vv:85" || a == "-pvv:0x55")
             {
                 return (Profile::Classic2D, "auto: -vv:85");
             }
@@ -192,9 +201,10 @@ pub fn text_list(codes: &[u8], street: &str) -> Vec<u8> {
 const BLANK_STREET: [u8; 3] = [0xF0, 0, 0];
 const BLANK_LIST: [u8; 3] = [0xF2, 0, 0];
 const BLANK_DEST: [u8; 3] = [0xF4, 0, 0];
+const BLANK_DEST_2D: [u8; 4] = [0xF4, 0, 0, 0];
 
-/// What a CarPlay maneuver looks like here: the HUD's list code (also 0x4CC d0 when far), the
-/// 0x4CC arrow (clockwise, 7.5 degree steps) and the 0x4CC mode when near.
+/// What a CarPlay maneuver looks like here: the HUD's list code (also 0x4CC/0x115 d0 when far), the
+/// turn arrow (clockwise, 7.5 degree steps) and the d0 mode when near.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     pub code: u8,
@@ -222,30 +232,64 @@ fn roundabout_octant(angle_deg: i16) -> (u8, u8) {
     }
 }
 
+#[cfg(test)]
 fn roundabout(exit_angle: Option<i16>, left_hand: bool) -> Look {
+    roundabout_for_profile(exit_angle, left_hand, Profile::Gen3)
+}
+
+fn roundabout_for_profile(exit_angle: Option<i16>, left_hand: bool, profile: Profile) -> Look {
     let base = if left_hand { 0xC0 } else { 0x60 };
     let (k, arrow) = exit_angle.map_or((0, 0x00), roundabout_octant);
     let code = base + k;
-    Look { code, arrow, mode: code }
+    let mode = match profile {
+        Profile::Gen3 => code,
+        // OEM 2D AppNavi (`sendClusterTurnData_Linux`) uses 0x21 (LHT clockwise) / 0x20 (RHT
+        // anticlockwise) with `dir = arrow` within 400 m, and `0xC0+k` / `0x60+k` + `dir = 0xFF` far.
+        Profile::Classic2D => if left_hand { 0x21 } else { 0x20 },
+    };
+    Look { code, arrow, mode }
 }
 
-/// CarPlay maneuver types (the numbering of LIVI's livi-aa-stack ManeuverType) to this car's look.
+/// CarPlay maneuver types (the numbering of LIVI's livi-aa-stack ManeuverType) to 3rd-gen look.
 pub fn look(m: &RouteGuidanceManeuverUpdate) -> Look {
+    look_for_profile(m, Profile::Gen3)
+}
+
+/// CarPlay maneuver types mapped per cluster generation (`Gen3` vs `Classic2D`).
+pub fn look_for_profile(m: &RouteGuidanceManeuverUpdate, profile: Profile) -> Look {
     let l = |code, arrow| Look { code, arrow, mode: 0x0D };
     let left_hand = m.driving_side == Some(1);
-    let uturn = if left_hand { Look { code: 0x49, arrow: 0x0C, mode: 0x1F } } else { Look { code: 0x48, arrow: 0x24, mode: 0x1F } };
+    let uturn = match profile {
+        Profile::Gen3 => {
+            if left_hand { Look { code: 0x49, arrow: 0x0C, mode: 0x1F } } else { Look { code: 0x48, arrow: 0x24, mode: 0x1F } }
+        }
+        // 2D AppNavi has only 0x48 for far U-turn (0x49 is 3D-High only); near is 0x1F + 0x0C/0x24.
+        Profile::Classic2D => Look { code: 0x48, arrow: if left_hand { 0x0C } else { 0x24 }, mode: 0x1F },
+    };
     let arrive = Look { code: 0x71, arrow: 0x00, mode: 0x71 };
     match m.maneuver_type.unwrap_or(0) {
         1 | 20 => l(0x46, 0x24),               // left, end of road left
         2 | 21 => l(0x43, 0x0C),               // right, end of road right
         4 | 18 | 26 => uturn,                  // U-turn, U-turn to route, U-turn when possible
-        6 | 7 | 28..=46 => roundabout(m.exit_angle, left_hand),
-        19 => roundabout(Some(180), left_hand), // roundabout U-turn
-        8 | 23 => l(0xA4, 0x06),               // off ramp, off ramp right
-        22 => l(0xA4, 0x2A),                   // off ramp left
+        6 | 7 | 28..=46 => roundabout_for_profile(m.exit_angle, left_hand, profile),
+        19 => roundabout_for_profile(Some(180), left_hand, profile), // roundabout U-turn
+        8 | 23 => match profile {              // off ramp, off ramp right
+            Profile::Gen3 => l(0xA4, 0x06),
+            Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
+        },
+        22 => match profile {                  // off ramp left
+            Profile::Gen3 => l(0xA4, 0x2A),
+            Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
+        },
         10 | 12 | 24 | 25 | 27 => arrive,      // end of navigation, arrived (left/right), end of directions
-        13 | 52 => l(0x47, 0x2D),              // keep left, change highway left
-        14 | 53 => l(0x42, 0x03),              // keep right, change highway right
+        13 | 52 => match profile {             // keep left, change highway left
+            Profile::Gen3 => l(0x47, 0x2D),
+            Profile::Classic2D => Look { code: 0xAE, arrow: 0x24, mode: 0x19 },
+        },
+        14 | 53 => match profile {             // keep right, change highway right
+            Profile::Gen3 => l(0x42, 0x03),
+            Profile::Classic2D => Look { code: 0xAD, arrow: 0x0C, mode: 0x19 },
+        },
         47 => l(0x45, 0x1E),                   // sharp left
         48 => l(0x44, 0x12),                   // sharp right
         49 => l(0x47, 0x2A),                   // slight left
@@ -331,11 +375,6 @@ fn bar(dist: u32, near: bool) -> u8 {
     if !near { 0 } else { (dist.div_ceil(40) * 10).clamp(10, 90) as u8 }
 }
 
-/// 2D/Inster approach bar on 0x123 byte 7: ceil(m * 100 / 400) when near, 0 when far.
-fn bar_2d(dist: u32, near: bool) -> u8 {
-    if !near { 0 } else if dist == 0 { 1 } else { (dist * 100).div_ceil(NEAR_M).clamp(1, 100) as u8 }
-}
-
 #[derive(Default, Clone, PartialEq, Debug)]
 pub struct Frames {
     pub can: Vec<(u16, [u8; 8])>,
@@ -365,6 +404,7 @@ pub struct Hud {
     out: Option<mpsc::SyncSender<Vec<Out>>>,
     out_drops: u64,
     pub profile: Profile,
+    profile_auto_fallback: bool,
     route: Route,
     tz_min: i32,
     last_rx: Option<Instant>,
@@ -383,9 +423,22 @@ pub struct Hud {
     last_note: String,
     /// the clock for ETA (UTC seconds), replaceable in tests
     pub now_utc: fn() -> u64,
-    /// the flag file for libhudshim.so ("" = none)
+    /// the flag file for libhudshim.so ("" = none); with profile 2d also `<own>.2d` (own_2d())
     pub own: String,
     owned_at: Option<Instant>,
+}
+
+/// Smack label `*` on `path` (anyone may read it); 0 on success, the error in errno otherwise
+fn smack_star(path: &str) -> i32 {
+    let path = std::ffi::CString::new(path).unwrap_or_default();
+    let label = c"*";
+    // SAFETY: both pointers are valid NUL-terminated strings for the duration of the call
+    unsafe {
+        #[cfg(target_os = "linux")]
+        { libc::setxattr(path.as_ptr(), c"security.SMACK64".as_ptr(), label.as_ptr().cast(), 1, 0) }
+        #[cfg(not(target_os = "linux"))]
+        { libc::setxattr(path.as_ptr(), c"security.SMACK64".as_ptr(), label.as_ptr().cast(), 1, 0, 0) }
+    }
 }
 
 fn system_utc() -> u64 {
@@ -401,7 +454,9 @@ impl Hud {
 
     pub fn new_for_car(tty: &str, profile_setting: &str, car_name: &str) -> Hud {
         let (profile, why) = detect_profile(profile_setting, car_name);
-        Self::new_with_profile(tty, profile, why)
+        let mut h = Self::new_with_profile(tty, profile, why);
+        h.profile_auto_fallback = why == "auto: default 3gen";
+        h
     }
 
     pub fn new_with_profile(tty: &str, profile: Profile, why: &str) -> Hud {
@@ -421,6 +476,7 @@ impl Hud {
             out,
             out_drops: 0,
             profile,
+            profile_auto_fallback: false,
             route: Route::default(),
             tz_min: 0,
             last_rx: None,
@@ -446,6 +502,17 @@ impl Hud {
         }
         match u16::from_be_bytes([frame[4], frame[5]]) {
             0x5201 => {
+                if self.profile_auto_fallback {
+                    self.profile_auto_fallback = false;
+                    let (p, why) = detect_profile("auto", "");
+                    if p != self.profile {
+                        self.profile = p;
+                        log!("hud: late profile switch -> {} [{}]", p.name(), why);
+                        if self.owned_at.is_some() {
+                            let _ = self.mark_2d();
+                        }
+                    }
+                }
                 let Ok(m) = RouteGuidanceUpdate::decode(frame) else { return };
                 self.guidance(m);
             }
@@ -644,7 +711,7 @@ impl Hud {
                 .map(|(id, d)| can(*id, d))
                 .collect();
                 v.push(tp(0x49B, &BLANK_STREET));
-                v.push(tp(0x49B, &BLANK_DEST));
+                v.push(tp(0x49B, &BLANK_DEST_2D));
                 v
             }
         }
@@ -676,7 +743,11 @@ impl Hud {
         let cur = r.current.first().copied();
         let m = cur.and_then(|i| r.maneuvers.get(&i));
         let arrived = r.state == Some(2);
-        let lk = if arrived { Look { code: 0x71, arrow: 0, mode: 0x71 } } else { m.map(look)? };
+        let lk = if arrived {
+            Look { code: 0x71, arrow: 0, mode: 0x71 }
+        } else {
+            m.map(|m| look_for_profile(m, self.profile))?
+        };
         let dist = if arrived { 0 } else { r.dist_to_maneuver.unwrap_or(0) };
         let near = arrived || r.dist_to_maneuver.map_or(true, |_| r.near);
         let arrow = if near { lk.arrow } else { 0xFF };
@@ -736,27 +807,32 @@ impl Hud {
                 }
             }
             Profile::Classic2D => {
-                // 0x115 HU_CLU_PE_02: [type, 0, 0, dir, dist_hi, dist_lo, unit<<4, tenth] (BE)
+                // OEM 2D AppNavi (`sendClusterTurnData_Linux`, HU_CLU_PE_02 0x115):
+                // - near (<= 400 m): [mode, 0, 0, arrow, m_hi, m_lo, 0x00, bar_lvl<<4]
+                // - far < 1000 m:    [code, 0, 0, 0xFF,  m_hi, m_lo, 0x0F, 0xF0]
+                // - far >= 1000 m:   [code, 0, 0, 0xFF, km_hi, km_lo, 0x1F, 0xF0 | tenth]
+                let bar_pct = if arrived || lk.mode == 0x71 { 0 } else { bar(dist, near) };
+                let bar_lvl = bar_pct / 10;
                 f.can.push((0x115, if near {
                     let d = be(dist);
-                    [lk.mode, 0, 0, lk.arrow, d[0], d[1], 0x00, 0x00]
+                    [lk.mode, 0, 0, lk.arrow, d[0], d[1], 0x00, bar_lvl << 4]
                 } else if dist < 1000 {
                     let d = be(dist);
-                    [lk.code, 0, 0, lk.arrow, d[0], d[1], 0x00, 0x00]
+                    [lk.code, 0, 0, 0xFF, d[0], d[1], 0x0F, 0xF0]
                 } else {
-                    let km = be(dist / 1000);
+                    let km = be((dist / 1000).min(999));
                     let tenth = ((dist % 1000) / 100) as u8;
-                    [lk.code, 0, 0, lk.arrow, km[0], km[1], 0x10, tenth]
+                    [lk.code, 0, 0, 0xFF, km[0], km[1], 0x1F, 0xF0 | tenth]
                 }));
-                // 0x123 HU_CLU_PE_07: bytes 0-2 = FF FF FF (no lane dist), byte 7 = bar %
-                f.can.push((0x123, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0x00, bar_2d(dist, near)]));
+                // 0x123 HU_CLU_PE_07 (BAR_NOLANE): bytes 0-2 & 4-6 = FF FF FF, byte 7 = bar %
+                f.can.push((0x123, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, bar_pct]));
                 // 0x1E7 HU_CLU_PE_13: [unit<<4|tenth, HH, MM, 00, dist_hi, dist_lo, 09, 00] (BE)
-                if eh != 0xFF || rem > 0 {
+                if eh < 24 && em < 60 {
                     f.can.push((0x1E7, if rem < 1000 {
                         let x = be(rem);
                         [0x00, eh, em, 0x00, x[0], x[1], 0x09, 0x00]
                     } else {
-                        let x = be(rem / 1000);
+                        let x = be((rem / 1000).min(9999));
                         let tenth = ((rem % 1000) / 100) as u8;
                         [0x10 | tenth, eh, em, 0x00, x[0], x[1], 0x09, 0x00]
                     }));
@@ -789,7 +865,7 @@ impl Hud {
         }
         // text only when it changes; the list is blanked first, as the built-in nav does
         if f.dest != self.sent.dest {
-            out.push(tp(tp_id, f.dest.as_deref().unwrap_or(&BLANK_DEST)));
+            out.push(tp(tp_id, f.dest.as_deref().unwrap_or(self.profile.blank_dest())));
         }
         if f.street != self.sent.street {
             out.push(tp(tp_id, f.street.as_deref().unwrap_or(&BLANK_STREET)));
@@ -837,14 +913,50 @@ impl Hud {
         }
     }
 
+    /// The flag file for libhudshim.so; a marker left by a 2d run (crash, profile changed) goes
+    /// unless this run is 2d itself - the shim only reads it under a fresh flag anyway.
+    pub fn set_own(&mut self, own: &str) {
+        self.own = own.to_string();
+        if !own.is_empty() && self.profile == Profile::Gen3 {
+            let _ = std::fs::remove_file(self.own_2d());
+        }
+    }
+
+    /// next to the flag while guiding with profile 2d: the shim then leaves out the 2D (Inster) ids
+    /// instead of the 3gen ones
+    fn own_2d(&self) -> String {
+        format!("{}.2d", self.own)
+    }
+
+    /// the 2d marker there for profile 2d, gone for 3gen. For 2d, what to add to the log line
+    fn mark_2d(&self) -> String {
+        if self.own.is_empty() {
+            return String::new();
+        }
+        let m = self.own_2d();
+        if self.profile != Profile::Classic2D {
+            let _ = std::fs::remove_file(&m);
+            return String::new();
+        }
+        if let Err(e) = std::fs::write(&m, b"2d") {
+            return format!(", cannot write {m}: {e} - the shim would leave the 3gen ids out");
+        }
+        if smack_star(&m) != 0 {
+            return format!(", {m} written (Smack label * not set: {})", std::io::Error::last_os_error());
+        }
+        format!(", {m} written: the shim leaves the 2D ids out")
+    }
+
     /// tell libhudshim.so we guide: the flag file, fresh at most OWN_TOUCH old, labelled `*` so
-    /// micommanager (Smack App::micommanager) may stat it
+    /// micommanager (Smack App::micommanager) may stat it; for profile 2d the marker first, so the
+    /// shim never sees a fresh flag without it
     fn touch_own(&mut self) {
         if self.own.is_empty() || self.owned_at.is_some_and(|t| t.elapsed() < OWN_TOUCH) {
             return;
         }
         let first = self.owned_at.is_none();
         self.owned_at = Some(Instant::now());
+        let marked = if first { self.mark_2d() } else { String::new() };
         if let Err(e) = std::fs::write(&self.own, b"1") {
             if first {
                 log!("hud: cannot write {}: {e} - the shim will not leave the nav's frames out", self.own);
@@ -852,16 +964,8 @@ impl Hud {
             return;
         }
         if first {
-            let path = std::ffi::CString::new(self.own.as_str()).unwrap_or_default();
-            let label = c"*";
-            // SAFETY: both pointers are valid NUL-terminated strings for the duration of the call
-            let r = unsafe {
-                #[cfg(target_os = "linux")]
-                { libc::setxattr(path.as_ptr(), c"security.SMACK64".as_ptr(), label.as_ptr().cast(), 1, 0) }
-                #[cfg(not(target_os = "linux"))]
-                { libc::setxattr(path.as_ptr(), c"security.SMACK64".as_ptr(), label.as_ptr().cast(), 1, 0, 0) }
-            };
-            log!("hud: {} touched every second while guiding (Smack label * {})", self.own,
+            let r = smack_star(&self.own);
+            log!("hud: {} touched every second while guiding (Smack label * {}){marked}", self.own,
                  if r == 0 { "set".to_string() } else { format!("not set: {}", std::io::Error::last_os_error()) });
         }
     }
@@ -869,6 +973,7 @@ impl Hud {
     fn disown(&mut self) {
         if self.owned_at.take().is_some() && !self.own.is_empty() {
             let _ = std::fs::remove_file(&self.own);
+            let _ = std::fs::remove_file(self.own_2d());
         }
     }
 
@@ -1129,6 +1234,45 @@ mod tests {
     }
 
     #[test]
+    fn the_2d_marker_is_there_only_for_profile_2d_while_guiding() {
+        let own = std::env::temp_dir().join(format!("hud-own2d-test-{}", std::process::id()));
+        let own_s = own.to_string_lossy().into_owned();
+        let mark = std::path::PathBuf::from(format!("{own_s}.2d"));
+        let mut h = Hud::new_with_profile("", Profile::Classic2D, "test");
+        h.set_own(&own_s);
+        for (_, f) in demo_route().into_iter().take(5) {
+            h.on_frame(&f);
+        }
+        assert!(h.active && own.exists() && mark.exists(), "2d guiding: flag and marker written");
+        h.blank("test");
+        assert!(!own.exists() && !mark.exists(), "blanked: flag and marker removed");
+        for (_, f) in demo_route().into_iter().take(5) {
+            h.on_frame(&f);
+        }
+        assert!(h.active && mark.exists(), "guiding again: marker back");
+        h.end("test");
+        assert!(!own.exists() && !mark.exists(), "ended: flag and marker removed");
+    }
+
+    #[test]
+    fn a_3gen_run_never_leaves_a_2d_marker() {
+        let own = std::env::temp_dir().join(format!("hud-own3g-test-{}", std::process::id()));
+        let own_s = own.to_string_lossy().into_owned();
+        let mark = std::path::PathBuf::from(format!("{own_s}.2d"));
+        std::fs::write(&mark, b"2d").unwrap(); // left behind by an earlier 2d run
+        let mut h = hud();
+        h.set_own(&own_s);
+        assert!(!mark.exists(), "startup with 3gen: stale marker removed");
+        std::fs::write(&mark, b"2d").unwrap();
+        for (_, f) in demo_route().into_iter().take(5) {
+            h.on_frame(&f);
+        }
+        assert!(h.active && own.exists() && !mark.exists(), "3gen guiding: flag, and no marker");
+        h.end("test");
+        assert!(!own.exists() && !mark.exists());
+    }
+
+    #[test]
     fn u_turn_arrival_and_the_end() {
         let mut h = hud();
         let man = |i: u16, kind: u8| RouteGuidanceManeuverUpdate {
@@ -1238,13 +1382,13 @@ mod tests {
         assert_eq!(f3.can[2].1[7], 30);
         assert_eq!(f3.list, Some(text_list(&[0xC0, 0xC3], "The Broadway")));
 
-        // Classic 2D near roundabout (103 m): 0x115 keeps 0xC0 (not 0x0D)
+        // Classic 2D near roundabout (103 m): 0x115 uses OEM 2D near mode 0x21 (LHT clockwise) + bar_lvl 3 (0x30)
         let mut h2 = Hud::new_with_profile("", Profile::Classic2D, "test");
         h2.now_utc = || 12 * 3600;
         h2.on_frame(&rb_man(0, 29, Some(1), Some(0), "The Broadway").encode());
         h2.on_frame(&upd_near(0, 103));
         let f2 = h2.frames().unwrap();
-        assert_eq!(f2.can[0], (0x115, [0xC0, 0, 0, 0x00, 0x00, 0x67, 0x00, 0x00]));
+        assert_eq!(f2.can[0], (0x115, [0x21, 0, 0, 0x00, 0x00, 0x67, 0x00, 0x30]));
 
         assert_eq!([lane_arrow(0), lane_arrow(45), lane_arrow(90), lane_arrow(-90), lane_arrow(180)], [1, 2, 3, 7, 5]);
     }
@@ -1254,6 +1398,8 @@ mod tests {
         assert_eq!(detect_profile("auto", "Inster").0, Profile::Classic2D);
         assert_eq!(detect_profile("2d", "IONIQ 6").0, Profile::Classic2D);
         assert_eq!(detect_profile("3gen", "Inster").0, Profile::Gen3);
+        assert_eq!(Profile::Classic2D.blank_dest(), &[0xF4, 0x00, 0x00, 0x00]);
+        assert_eq!(Profile::Gen3.blank_dest(), &[0xF4, 0x00, 0x00]);
 
         let mut h = Hud::new_with_profile("", Profile::Classic2D, "test");
         h.now_utc = || 12 * 3600; // 12:00 UTC
@@ -1298,15 +1444,112 @@ mod tests {
             destination_time_zone_offset_minutes: None,
         }.encode());
         let f = h.frames().unwrap();
-        // 0x115: BE 82m (0x0052), right turn 0x0C, near mode 0x0D
-        assert_eq!(f.can[0], (0x115, [0x0D, 0, 0, 0x0C, 0x00, 0x52, 0x00, 0x00]));
-        // 0x123: FF FF FF (no lane dist), bar = ceil(82*100/400) = 21 = 0x15
-        assert_eq!(f.can[1], (0x123, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0x00, 0x15]));
+        // 0x115: BE 82m (0x0052), right turn 0x0C, near mode 0x0D, bar_lvl=3 (0x30)
+        assert_eq!(f.can[0], (0x115, [0x0D, 0, 0, 0x0C, 0x00, 0x52, 0x00, 0x30]));
+        // 0x123: BAR_NOLANE (bytes 0-2 & 4-6 = FF), bar_pct = 30 (0x1E)
+        assert_eq!(f.can[1], (0x123, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 30]));
         // 0x1E7: 1.5 km -> byte0 = 0x15, 12:30, BE 1 km (0x0001), 0x09 0x00
         assert_eq!(f.can[2], (0x1E7, [0x15, 12, 30, 0x00, 0x00, 0x01, 0x09, 0x00]));
         assert!(f.can.iter().all(|(id, _)| *id != 0x4E8), "never emit 0x4E8 on 2D");
         assert!(f.list.is_none());
         assert!(f.lanes.is_none());
+    }
+
+    #[test]
+    fn inster_2d_far_and_near_roundabout_fork_and_uturn_match_appnavi() {
+        // Replays Keevy's 2026-12-20 Inster drive (LHT, driving_side = Some(1)) plus >= 1 km,
+        // highway fork/off-ramp, and LHT U-turn opcodes on Profile::Classic2D.
+        let mut h = Hud::new_with_profile("", Profile::Classic2D, "test");
+        h.now_utc = || 21 * 3600 + 18 * 60; // 21:18 UTC
+        let man = |i: u16, kind: u8, side: u8, angle: Option<i16>, road: &str| {
+            RouteGuidanceManeuverUpdate {
+                display_component_id: Some(0),
+                index: Some(i),
+                description: None,
+                maneuver_type: Some(kind),
+                after_maneuver_road_name: Some(road.into()),
+                distance_between: None,
+                distance_between_display: None,
+                distance_between_units: None,
+                driving_side: Some(side),
+                junction_type: angle.map(|_| 1),
+                junction_element_angles: Vec::new(),
+                exit_angle: angle,
+                linked_lane_guidance: None,
+                exit_info: None,
+            }
+            .encode()
+        };
+        h.on_frame(&man(0, 1, 1, None, "Main St"));                // near left turn
+        h.on_frame(&man(3, 28, 1, Some(-90), "Roundabout Exit"));  // LHT 1st-exit left roundabout (-90 deg)
+        h.on_frame(&man(4, 53, 1, None, "M50"));                   // keep/change highway right -> 2D fork right
+        h.on_frame(&man(5, 22, 1, None, "Exit 9"));                // off-ramp left -> 2D fork left
+        h.on_frame(&man(6, 4, 1, None, "Return Rd"));              // LHT U-turn
+
+        let upd = |cur: u16, to: u32, rem: u32| {
+            RouteGuidanceUpdate {
+                display_component_id: Some(0),
+                state: Some(1),
+                maneuver_state: Some(1),
+                current_road_name: Some("Approach Rd".into()),
+                destination_name: Some("Dest".into()),
+                eta: None,
+                time_remaining: Some(292),
+                distance_remaining: Some(rem),
+                distance_remaining_display: None,
+                distance_remaining_units: None,
+                distance_to_maneuver: Some(to),
+                distance_to_maneuver_display: None,
+                distance_to_maneuver_units: None,
+                current_maneuver_list: Some(cur.to_be_bytes().to_vec()),
+                maneuver_count: Some(7),
+                visible_in_app: Some(true),
+                lane_guidance_index: None,
+                lane_guidance_count: None,
+                lane_guidance_shown: Some(false),
+                source_name: Some("Maps".into()),
+                source_supports_route_guidance: Some(true),
+                destination_time_zone_offset_minutes: None,
+            }
+            .encode()
+        };
+
+        // Turn #0 at 200 m (near): 0D 00 00 24 00 C8 00 50, bar 50%
+        h.on_frame(&upd(0, 200, 1353));
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x115, [0x0D, 0x00, 0x00, 0x24, 0x00, 0xC8, 0x00, 0x50]));
+        assert_eq!(f.can[1], (0x123, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 50]));
+
+        // Turn #3 at 600 m (far < 1 km): LHT roundabout 0xC9, dir=0xFF, BE 600 m (02 58), b6=0x0F, b7=0xF0, bar=0
+        h.on_frame(&upd(3, 600, 1000));
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x115, [0xC9, 0x00, 0x00, 0xFF, 0x02, 0x58, 0x0F, 0xF0]));
+        assert_eq!(f.can[1], (0x123, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00]));
+
+        // Turn #3 at 250 m (near <= 400 m): 2D clockwise roundabout 0x21, dir=0x24, BE 250 m (00 FA), b6=0x00, b7=0x70
+        h.on_frame(&upd(3, 250, 650));
+        let f = h.frames().unwrap();
+        assert_eq!(f.can[0], (0x115, [0x21, 0x00, 0x00, 0x24, 0x00, 0xFA, 0x00, 0x70]));
+        assert_eq!(f.can[1], (0x123, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 70]));
+
+        // Turn #4 (highway fork right) at 2,540 m (2.5 km far): 0xAD, dir=0xFF, BE 2 km (00 02), b6=0x1F, b7=0xF5
+        h.on_frame(&upd(4, 2540, 5000));
+        assert_eq!(h.frames().unwrap().can[0], (0x115, [0xAD, 0x00, 0x00, 0xFF, 0x00, 0x02, 0x1F, 0xF5]));
+        // Near at 160 m: 2D fork 0x19 + dir 0x0C, BE 160 m (00 A0), bar_lvl=4 (0x40)
+        h.on_frame(&upd(4, 160, 2600));
+        assert_eq!(h.frames().unwrap().can[0], (0x115, [0x19, 0x00, 0x00, 0x0C, 0x00, 0xA0, 0x00, 0x40]));
+
+        // Turn #5 (off-ramp left) far 800 m -> 0xAE, near 120 m -> 0x19 + 0x24
+        h.on_frame(&upd(5, 800, 2000));
+        assert_eq!(h.frames().unwrap().can[0], (0x115, [0xAE, 0x00, 0x00, 0xFF, 0x03, 0x20, 0x0F, 0xF0]));
+        h.on_frame(&upd(5, 120, 1320));
+        assert_eq!(h.frames().unwrap().can[0], (0x115, [0x19, 0x00, 0x00, 0x24, 0x00, 0x78, 0x00, 0x30]));
+
+        // Turn #6 (LHT U-turn) far 500 m -> 0x48 (never 3D-only 0x49), near 80 m -> 0x1F + 0x0C
+        h.on_frame(&upd(6, 500, 900));
+        assert_eq!(h.frames().unwrap().can[0], (0x115, [0x48, 0x00, 0x00, 0xFF, 0x01, 0xF4, 0x0F, 0xF0]));
+        h.on_frame(&upd(6, 80, 480));
+        assert_eq!(h.frames().unwrap().can[0], (0x115, [0x1F, 0x00, 0x00, 0x0C, 0x00, 0x50, 0x00, 0x20]));
     }
 
     #[test]

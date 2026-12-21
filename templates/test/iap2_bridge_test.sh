@@ -812,7 +812,7 @@ umask 022; R=$W/urun8; rm -rf "$R"; mkdir -p "$R"
 : > "$R/wpa_ap.conf"; chmod 644 "$R/wpa_ap.conf"; conf_24 > /dev/null
 [ "$(stat -c %a "$R/wpa_ap.conf")" = 600 ] && ok "conf_24: the generated AP config is mode 600 (umask 022, an older 644 copy replaced)" || bad "conf_24 mode $(stat -c %a "$R/wpa_ap.conf")"
 conf_5 5745 alt > /dev/null; [ "$(stat -c %a "$R/5g-wpa_ap.conf")" = 600 ] && ok "conf_5: mode 600" || bad "conf_5 mode $(stat -c %a "$R/5g-wpa_ap.conf")"
-need fw_build ev_flag fuel_value ev_fuel_lines ev_fuel_note write_conf append_extra_boot
+need fw_build ev_flag fuel_value hud_profile_line ev_fuel_lines ev_fuel_note write_conf append_extra_boot
 CONF=$W/c8/iap2bt.conf; mkdir -p "$W/c8"; : > "$CONF"; chmod 644 "$CONF"
 VERSION_TXT=$W/version.txt; echo 5W.XXX.S5W_L.001.001.260319 > "$VERSION_TXT"; VBTD_FW_BUILD=260128
 AP_SSID=T-CarPlay; AP_PSK=not-a-real-key; CH=149; PORTS=7000; SRCV=""
@@ -856,6 +856,13 @@ VBTD_FW_BUILD=260319; [ "$(evc garbage)" = "ev=0 " ] && VBTD_FW_BUILD=260128 && 
 echo 5W.XXX.S5W_L.001.001.260319 > "$VERSION_TXT"; STICK=$W/stick; printf 'fuel=Diesel\r\n' > "$STICK/iap2_extra.conf"; rm -f "$OM/iap2/extra.conf"; : > "$LOG"; write_conf
 command grep -qx 'fuel=Diesel' "$CONF" && ok "fuel= from the stick's iap2_extra.conf (CRLF) is used" || bad "stick fuel: $(cat "$CONF")"
 command grep -q 'vehicle: firmware 260319, ev=0 fuel=Diesel' "$LOG" && ok "write_conf logs the vehicle line (firmware, ev, fuel)" || bad "vehicle log: $(cat "$LOG")"
+hpc(){ echo "$1" > "$VERSION_TXT"; rm -f "$OM/iap2/extra.conf"; [ -n "${2:-}" ] && printf '%b' "$2" > "$OM/iap2/extra.conf"; : > "$LOG"; write_conf; command grep -c '^hud_profile=' "$CONF"; command grep '^hud_profile=' "$CONF" | head -1; }
+rm -f "$STICK/iap2_extra.conf"
+[ "$(hpc 5W.XXX.S5W_L.001.001.260319 | tr '\n' ' ')" = "1 hud_profile=3gen " ] && ok "write_conf 260319 pins hud_profile=3gen (no late switch to the Inster profile)" || bad "260319 hud_profile: $(hpc 5W.XXX.S5W_L.001.001.260319 | tr '\n' ' ')"
+[ "$(hpc 5W.XXX.S5W_L.001.001.260128 | head -1)" = 0 ] && [ "$(hpc 5W.XXX.S5W_L.001.001.260820 | head -1)" = 0 ] && ok "IONIQ firmwares get no hud_profile line (upstream auto-detect unchanged)" || bad "IONIQ hud_profile line"
+[ "$(hpc 5W.XXX.S5W_L.001.001.260319 'hud_profile=2d\n' | head -1)" = 0 ] && ok "extra.conf hud_profile= wins: no pinned line written for 260319" || bad "hud_profile override"
+command grep -q 'vehicle: firmware 260319, ev=0 hud_profile=3gen' "$LOG" || { hpc 5W.XXX.S5W_L.001.001.260319 >/dev/null; }
+command grep -q 'hud_profile=3gen' "$LOG" && ok "the vehicle log line shows the pinned profile" || bad "vehicle log hud_profile: $(cat "$LOG")"
 rm -f "$STICK/iap2_extra.conf"; STICK=""
 command grep -q '^passphrase=not-a-real-key$' "$CONF" && command grep -q '^ssid=T-CarPlay$' "$CONF" && ok "write_conf still writes the AP fields" || bad "write_conf lost fields"
 

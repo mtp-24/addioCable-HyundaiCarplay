@@ -91,5 +91,32 @@ int main(int argc, char **argv) {
     reset((size_t)-1, 0, 0);
     r = write(fd, nav, 16);
     check("flag, only nav frames: all left out, n back", r, 16, -1, 0);
+
+    /* per profile: 2D | 3gen | 2D | other; the flag is still there */
+    uint8_t d1[16], d2[16], buf2[64];
+    frame(d1, 0x507, 0x40); frame(d2, 0x115, 0x50);
+    n = 0;
+    memcpy(buf2 + n, d1, 16); n += 16; memcpy(buf2 + n, nav, 16); n += 16;
+    memcpy(buf2 + n, d2, 16); n += 16; memcpy(buf2 + n, o2, 16); n += 16;
+    reset((size_t)-1, (size_t)-1, 0);
+    r = write(fd, buf2, n);
+    check("3gen: the 2D ids 0x507/0x115 kept, 0x4CC left out", r, (ssize_t)n, -1, 48);
+    char mk[512];
+    snprintf(mk, sizeof mk, "%s.2d", argv[2]);
+    f = fopen(mk, "w"); fputs("2d", f); fclose(f);
+    reset((size_t)-1, (size_t)-1, 0);
+    r = write(fd, buf2, n);
+    check("2d marker: 0x4CC kept, 0x507/0x115 left out", r, (ssize_t)n, -1, 32);
+    reset((size_t)-1, 16 + 3, 0);
+    r = write(fd, buf2, n);
+    check("2d marker, 0x4CC out, last frame cut 3 bytes in: exact position 48+3", r, 51, -1, 19);
+    reset((size_t)-1, (size_t)-1, 0);
+    r = write(fd, nav, 16);
+    check("2d marker, only a 3gen nav frame: written whole", r, 16, -1, 16);
+    unlink(argv[2]);
+    reset((size_t)-1, (size_t)-1, 0);
+    r = write(fd, buf2, n);
+    check("2d marker but no flag: everything written", r, (ssize_t)n, -1, (size_t)n);
+    unlink(mk);
     return fails ? 1 : 0;
 }

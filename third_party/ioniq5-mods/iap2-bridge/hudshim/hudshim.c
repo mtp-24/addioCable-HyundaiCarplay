@@ -12,7 +12,9 @@
  * trick as libcpaac.so), which provides every dlt_* symbol. In micommanager only, a write to the
  * micom UART is split into frames (AA <cat> <op> <n> <n bytes> <xor>); while iap2bt keeps the flag
  * file fresh (touched every second while it guides), frames for the nav's own CAN ids are left
- * out. Anything that does not parse as whole frames is written untouched. In every other process
+ * out: the 3gen ids, or the 2D (Inster) ids while the marker <flag>.2d exists next to the flag
+ * (iap2bt creates it for profile 2d only) - never both, so one cluster's ids never filter the
+ * other's frames. Anything that does not parse as whole frames is written untouched. In every other process
  * that loads it during that window it only passes write() on.
  * Log: /run/iap2bt/hud-shim.log (the first UART writes in hex, then what was left out). */
 #define _GNU_SOURCE
@@ -31,6 +33,9 @@
 
 #ifndef SHIM_FLAG
 #define SHIM_FLAG "/run/om_hud_own"
+#endif
+#ifndef SHIM_2D
+#define SHIM_2D SHIM_FLAG ".2d" /* iap2bt's profile is 2d (Classic2D, Inster) */
 #endif
 #ifndef SHIM_OFF
 #define SHIM_OFF "/run/iap2bt/hudshim.off"
@@ -57,17 +62,20 @@ static unsigned shown, unparsed, owned_now;
 static unsigned long dropped, passed;
 static time_t last_summary;
 
-/* 3gen (IONIQ 5/6, EV6): 0x4CC/0x4E8/0x63E/0x640/0x641/0x642 + TP 0x6E7/0x680/0x681
- * 2D classic (Inster):   0x115/0x123/0x1E7/0x1E8             + TP 0x49B/0x4E1/0x4CF
- * Note: 0x4E8 is NOT in NAV_TP because on 2D it carries radio text TP. */
-static const uint16_t NAV_CAN[] = {
-    0x4CC, 0x4E8, 0x63E, 0x640, 0x641, 0x642,
-    0x115, 0x123, 0x1E7, 0x1E8,
-};
-static const uint16_t NAV_TP[] = {
-    0x6E7, 0x680, 0x681,
-    0x49B, 0x4E1, 0x4CF,
-};
+/* Per profile, only one set is left out at a time (MODE_3GEN or MODE_2D; MODE_ANY only to find out
+ * whether a write has any nav frame at all before the flag is looked at):
+ * 3gen (IONIQ 5/6, EV6, also Kia Sportage NQ5 260319): 0x4CC/0x4E8/0x63E/0x640/0x641/0x642
+ *                                                      + TP 0x6E7/0x680/0x681
+ * 2D classic (Inster): 0x115/0x123/0x1E7/0x1E8/0x507/0x3CA + TP 0x49B/0x4E1/0x4CF
+ * Note: 0x4E8 is NOT in a TP list because on 2D it carries radio text TP. */
+#define MODE_3GEN 1
+#define MODE_2D 2
+#define MODE_ANY (MODE_3GEN | MODE_2D)
+static const uint16_t CAN_3GEN[] = {0x4CC, 0x4E8, 0x63E, 0x640, 0x641, 0x642};
+static const uint16_t TP_3GEN[] = {0x6E7, 0x680, 0x681};
+static const uint16_t CAN_2D[] = {0x115, 0x123, 0x1E7, 0x1E8, 0x507, 0x3CA};
+static const uint16_t TP_2D[] = {0x49B, 0x4E1, 0x4CF};
+#define N(a) (sizeof a / sizeof *a)
 
 /* stat/fstat as system calls: the unit's glibc 2.25 exports only __xstat/__fxstat (its stat() is
  * an inline wrapper in libc_nonshared.a); on x86-64 the kernel's struct stat is glibc's */
@@ -136,7 +144,7 @@ __attribute__((constructor)) static void init(void) {
        getpid(), SHIM_TTY, major(tty_rdev), minor(tty_rdev), SHIM_FLAG);
 }
 
-/* iap2bt guides right now */
+/* iap2bt guides right now: 0, or which ids to leave out (MODE_2D while the marker is there) */
 static int owned(void) {
     struct stat st;
     if (st_path(SHIM_OFF, &st) == 0)
@@ -144,7 +152,10 @@ static int owned(void) {
     if (st_path(SHIM_FLAG, &st) != 0)
         return 0;
     time_t now = time(NULL);
-    return now - st.st_mtime <= FRESH_S && st.st_mtime - now <= FRESH_S;
+    if (now - st.st_mtime > FRESH_S || st.st_mtime - now > FRESH_S)
+        return 0;
+    /* the marker only counts under a fresh flag, so a stale one left behind cannot filter */
+    return st_path(SHIM_2D, &st) == 0 ? MODE_2D : MODE_3GEN;
 }
 
 static int listed(uint16_t id, const uint16_t *ids, size_t n) {
@@ -154,15 +165,17 @@ static int listed(uint16_t id, const uint16_t *ids, size_t n) {
     return 0;
 }
 
-/* the nav's own cluster frame (CAN or the micom's ISO-TP text) */
-static int nav_frame(const uint8_t *f, size_t len) {
+/* the nav's own cluster frame (CAN or the micom's ISO-TP text) for the profile(s) in mode */
+static int nav_frame(const uint8_t *f, size_t len, int mode) {
     if (len < 7 || f[1] != 0x04)
         return 0;
     uint16_t id = (uint16_t)(f[4] << 8 | f[5]);
     if (f[2] == 0x00)
-        return listed(id, NAV_CAN, sizeof NAV_CAN / sizeof *NAV_CAN);
+        return ((mode & MODE_3GEN) && listed(id, CAN_3GEN, N(CAN_3GEN))) ||
+               ((mode & MODE_2D) && listed(id, CAN_2D, N(CAN_2D)));
     if (f[2] == 0x03)
-        return listed(id, NAV_TP, sizeof NAV_TP / sizeof *NAV_TP);
+        return ((mode & MODE_3GEN) && listed(id, TP_3GEN, N(TP_3GEN))) ||
+               ((mode & MODE_2D) && listed(id, TP_2D, N(TP_2D)));
     return 0;
 }
 
@@ -189,15 +202,17 @@ static int whole_frames(const uint8_t *b, size_t n) {
     return 1;
 }
 
-/* the filter itself, also used by the desk test: returns the bytes to write in out (*out_n) */
+/* the filter itself, also used by the desk test: returns the bytes to write in out (*out_n).
+ * own: 0 = keep everything, MODE_2D (2) = leave the 2D ids out, any other value the 3gen ids. */
 EXPORT int hudshim_filter(const uint8_t *b, size_t n, int own, uint8_t *out, size_t *out_n) {
+    int mode = !own ? 0 : own == MODE_2D ? MODE_2D : MODE_3GEN;
     if (!whole_frames(b, n))
         return -1;
     size_t o = 0;
     int left_out = 0;
     for (size_t i = 0, len; i < n; i += len) {
         len = frame_len(b + i, n - i);
-        if (own && nav_frame(b + i, len)) {
+        if (mode && nav_frame(b + i, len, mode)) {
             left_out++;
         } else {
             memcpy(out + o, b + i, len);
@@ -214,7 +229,7 @@ EXPORT int hudshim_filter(const uint8_t *b, size_t n, int own, uint8_t *out, siz
  * sent - the caller's retry then resumes mid-frame, does not parse as whole frames and is passed on
  * verbatim, which completes the frame. With nothing written and no leading frame left out: -1 with
  * the write's own errno, or 0 if it returned 0. */
-static ssize_t write_kept(int fd, const uint8_t *b, size_t n, const uint8_t *out, size_t out_n) {
+static ssize_t write_kept(int fd, const uint8_t *b, size_t n, const uint8_t *out, size_t out_n, int mode) {
     size_t done = 0;
     ssize_t w = 0;
     int err = 0;
@@ -235,7 +250,7 @@ static ssize_t write_kept(int fd, const uint8_t *b, size_t n, const uint8_t *out
     size_t covered = 0, o = 0;
     for (size_t i = 0, len; i < n; i += len) {
         len = frame_len(b + i, n - i);
-        if (nav_frame(b + i, len)) {
+        if (nav_frame(b + i, len, mode)) {
             covered = i + len;
             continue;
         }
@@ -269,11 +284,11 @@ static __attribute__((noinline)) ssize_t uart_write(int fd, const uint8_t *b, si
         errno = saved_errno;
         return raw_write(fd, b, n);
     }
-    /* any nav frame at all? only then look at the flag */
+    /* any nav frame of either profile? only then look at the flag */
     const uint8_t *first_nav = NULL;
     for (size_t i = 0, len; i < n; i += len) {
         len = frame_len(b + i, n - i);
-        if (nav_frame(b + i, len)) {
+        if (nav_frame(b + i, len, MODE_ANY)) {
             first_nav = b + i;
             break;
         }
@@ -281,20 +296,36 @@ static __attribute__((noinline)) ssize_t uart_write(int fd, const uint8_t *b, si
     errno = saved_errno;
     if (!first_nav)
         return raw_write(fd, b, n);
-    int own = owned();
+    int own = owned(); /* 0, MODE_3GEN or MODE_2D */
     unsigned prev_own = __atomic_exchange_n(&owned_now, (unsigned)own, __ATOMIC_ACQ_REL);
     if (own != (int)prev_own) {
-        lg(own ? "CarPlay guides: the built-in nav's cluster frames are left out"
-               : "CarPlay stopped guiding: the built-in nav's cluster frames go through again");
+        if (own)
+            lg("CarPlay guides (profile %s): the built-in nav's %s cluster frames are left out",
+               own == MODE_2D ? "2d" : "3gen", own == MODE_2D ? "2D" : "3gen");
+        else
+            lg("CarPlay stopped guiding: the built-in nav's cluster frames go through again");
     }
     if (!own) {
         __atomic_add_fetch(&passed, 1ul, __ATOMIC_RELAXED);
         errno = saved_errno;
         return raw_write(fd, b, n);
     }
+    /* the first frame of this profile; none (only the other profile's ids): written as is */
+    first_nav = NULL;
+    for (size_t i = 0, len; i < n; i += len) {
+        len = frame_len(b + i, n - i);
+        if (nav_frame(b + i, len, own)) {
+            first_nav = b + i;
+            break;
+        }
+    }
+    if (!first_nav) {
+        errno = saved_errno;
+        return raw_write(fd, b, n);
+    }
     uint8_t out[MAX_BUF];
     size_t out_n = 0;
-    int left_out = hudshim_filter(b, n, 1, out, &out_n);
+    int left_out = hudshim_filter(b, n, own, out, &out_n);
     if (__atomic_fetch_add(&dropped, 1ul, __ATOMIC_RELAXED) < 20)
         lg("left out %d nav frame(s) of 0x%02x%02x (%zu bytes written of %zu)",
            left_out, first_nav[4], first_nav[5], out_n, n);
@@ -307,7 +338,7 @@ static __attribute__((noinline)) ssize_t uart_write(int fd, const uint8_t *b, si
         lg("%lu nav write(s) left out so far, %lu passed while CarPlay was not guiding", d_total, p_total);
     }
     errno = saved_errno;
-    ssize_t r = write_kept(fd, b, n, out, out_n);
+    ssize_t r = write_kept(fd, b, n, out, out_n, own);
     if (r >= 0)
         errno = saved_errno; /* an EINTR retried inside write_kept is not the caller's business */
     return r;

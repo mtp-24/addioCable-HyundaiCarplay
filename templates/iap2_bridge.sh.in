@@ -1185,9 +1185,18 @@ fuel_value(){   # letters and commas only (e.g. Diesel, Gasoline,Electric); anyt
   case "$_f" in ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz,]*) return 0 ;; esac
   echo "$_f"
 }
+# Cluster profile: 260319 (Sportage NQ5) uses the IONIQ-style (3gen) cluster frames. Pin it so the
+# worker's late /proc re-check (an Inster heuristic) can never switch it to the 2D frames and the
+# 2D filter list. extra.conf `hud_profile=` still wins (it is appended after these lines).
+hud_profile_line(){
+  [ -n "$(extra_get hud_profile)" ] && return 0
+  case "$(fw_build)" in 260319) echo "hud_profile=3gen" ;; esac
+  return 0
+}
 ev_fuel_lines(){
   echo "ev=$(ev_flag)"
   _fv=$(fuel_value); [ -n "$_fv" ] && echo "fuel=$_fv"
+  hud_profile_line
   return 0
 }
 ev_fuel_note(){
@@ -1903,7 +1912,7 @@ connect_early=30"
   esac
   if [ -s "$BOOTC" ]; then
     # ev= / fuel= follow the firmware and extra.conf now, whatever an older cache says
-    sed -e '/^ev=/d' -e '/^fuel=/d' "$BOOTC" | psk_write "$CONF"; ev_fuel_lines >> "$CONF"; ev_fuel_note
+    sed -e '/^ev=/d' -e '/^fuel=/d' -e '/^hud_profile=/d' "$BOOTC" | psk_write "$CONF"; ev_fuel_lines >> "$CONF"; ev_fuel_note
     # the phone connects Bluetooth but does not open iAP2 itself (cold start 2026-11-28): one
     # car-side connect 3 s after its Bluetooth is up, and 30 s after our listen as the backstop
     printf '%s\n' "$BOOT_CONNECT" >> "$CONF"

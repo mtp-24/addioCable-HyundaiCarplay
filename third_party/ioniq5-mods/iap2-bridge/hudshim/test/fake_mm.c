@@ -1,6 +1,7 @@
 /* desk test: stands in for micommanager_userspace (the binary is given that name), linked so that
  * the host build of the shim comes before libc - as libdlt comes before libpthread on the car.
- * Writes nav and non-nav micom frames to the pty at SHIM_TTY, first without, then with the flag. */
+ * Writes nav and non-nav micom frames to the pty at SHIM_TTY, first without, then with the flag,
+ * then with the flag and the 2D marker <flag>.2d. */
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,16 +39,44 @@ static void burst(int fd) {
     (void)!write(fd, "hello", 5);                   /* not micom frames */
 }
 
+/* per profile: each id alone, then all in one write; 0x4D8 is no nav id on either cluster */
+static void burst2(int fd) {
+    static const uint16_t can[] = {0x115, 0x507, 0x3CA, 0x4CC, 0x640, 0x4D8};
+    static const uint16_t tps[] = {0x49B, 0x6E7};
+    const uint8_t d[8] = {1, 2, 3, 4, 5, 6, 7, 8}, txt[3] = {0xF0, 0, 0};
+    uint8_t all[512], f[64];
+    size_t na = 0, nf;
+    for (size_t i = 0; i < sizeof can / sizeof *can; i++) {
+        frame(f, &nf, 0x00, can[i], d, 8);
+        (void)!write(fd, f, nf);
+        memcpy(all + na, f, nf); na += nf;
+    }
+    for (size_t i = 0; i < sizeof tps / sizeof *tps; i++) {
+        frame(f, &nf, 0x03, tps[i], txt, 3);
+        (void)!write(fd, f, nf);
+        memcpy(all + na, f, nf); na += nf;
+    }
+    (void)!write(fd, all, na);
+}
+
 int main(int argc, char **argv) {
     const char *tty = argv[1], *flag = argv[2];
     int fd = open(tty, O_WRONLY | O_NOCTTY);
     if (fd < 0) { perror("open tty"); return 1; }
     struct termios tio;
     tcgetattr(fd, &tio); cfmakeraw(&tio); tcsetattr(fd, TCSANOW, &tio);
+    char mk[512];
+    snprintf(mk, sizeof mk, "%s.2d", flag);
     unlink(flag);
+    unlink(mk);
     burst(fd);
+    burst2(fd);                                     /* no flag: everything */
     FILE *f = fopen(flag, "w"); fputs("1", f); fclose(f);
     burst(fd);
+    burst2(fd);                                     /* flag: the 3gen ids left out */
+    f = fopen(mk, "w"); fputs("2d", f); fclose(f);
+    burst2(fd);                                     /* flag + marker: the 2D ids left out */
+    unlink(mk);
     (void)argc;
     return 0;
 }

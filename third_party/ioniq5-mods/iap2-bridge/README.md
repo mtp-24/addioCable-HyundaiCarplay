@@ -556,7 +556,11 @@ libdlt.so.2 before libpthread, so the shim (SONAME libdlt.so.2, NEEDED a copy of
 at /rw_data/om/mm/libdlt.real.so) interposes write(): in micommanager only, writes to /dev/ttyS1 are
 split into micom frames (`AA cat op n .. xor`) and, while iap2bt keeps `/run/om_hud_own` fresh
 (`hud_own`, touched every second while guiding, removed at the end; 3 s staleness), frames for
-0x4CC/4E8/63E/640/641/642 and texts 0x6E7/680/681 are left out; anything unparseable goes through.
+0x4CC/4E8/63E/640/641/642 and texts 0x6E7/680/681 (3gen; also the Sportage NQ5 260319) are left
+out - or, while the marker `/run/om_hud_own.2d` is there too (iap2bt writes it for `hud_profile` 2d
+only, removes it with the flag, and a 3gen start removes a stale one), only the 2D/Inster ids
+0x115/123/1E7/1E8/507/3CA and texts 0x49B/4E1/4CF. One car's list never filters the other's
+frames. Anything unparseable goes through.
 USB only, nothing persistent: `hud_shim.sh` (Run from USB, in trip-test/) bind-mounts it over
 /usr/lib/libdlt.so.2.17.0 just while `systemctl restart dbus-com.lge.car.micom.service`, then
 unmounts; `hud_shim_off.sh` or a reboot = stock. **That restart also restarts every unit with

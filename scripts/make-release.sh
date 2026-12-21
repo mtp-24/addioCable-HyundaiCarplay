@@ -29,7 +29,7 @@ fi
 B="$D/build/iap2-bridge/bundle"
 SVC="$D/build/iap2-bridge/out/om-iap2-boot.service"
 for f in iap2bt iap2_bridge.sh; do
-	[ -s "$B/$f" ] || { echo "missing $B/$f - build the bundle first (docs/REPRODUCE.md)"; exit 1; }
+	[ -s "$B/$f" ] || { echo "missing $B/$f - build the bundle first (docs/REPRODUCE.md)" >&2; exit 1; }
 done
 [ -s "$SVC" ] || { echo "missing $SVC"; exit 1; }
 
@@ -45,6 +45,14 @@ for pair in libcpaac.so:CPAAC_SHA libhudshim.so:HUDSHIM_SHA; do
 	fi
 done
 
+# a bundle without a shim the unit's files call for is incomplete (upstream 864426b)
+if [ ! -s "$B/libcpaac.so" ] && [ "${ALLOW_VIDEO_ONLY:-0}" != 1 ] && [ -s "$D/build/iap2-bridge/unit/libCarPlayAppFramework.so" ]; then
+	echo "libcpaac.so is missing from the bundle (set ALLOW_VIDEO_ONLY=1 if intentional)" >&2; exit 1
+fi
+if [ ! -s "$B/libhudshim.so" ] && [ -s "$D/build/iap2-bridge/unitlibs/libc.so.6" ] && [ -s "$D/build/iap2-bridge/unitlibs/libdl.so.2" ]; then
+	echo "libhudshim.so is missing from the bundle (unitlibs are present) - rebuild with make_bundle.sh" >&2; exit 1
+fi
+
 # A bundle older than its sources would ship yesterday's script or binaries under today's docs.
 SHARE="$D/third_party/ioniq5-mods/iap2-bridge"
 stale=""
@@ -54,13 +62,13 @@ newer(){ # newer <built file> <source>... -> the sources newer than the built fi
 }
 BD="$D/build/iap2-bridge"
 stale="$stale
-$(newer "$B/iap2_bridge.sh" "$D/templates/iap2_bridge.sh.in" "$BD/cave.s" "$BD/mkpatch_mac.py" "$BD/gen_iap2_bridge.py" "$BD"/vbtd_patch*.inc "$BD"/out/vbtd_patch*.inc "$BD/out/cpaac.inc" "$BD/out/hudshim.inc")"
+$(newer "$B/iap2_bridge.sh" "$D/templates/iap2_bridge.sh.in" "$BD/cave.s" "$BD/mkpatch_mac.py" "$BD/gen_iap2_bridge.py" "$BD/make_bundle.sh" "$BD"/vbtd_patch*.inc "$BD"/out/vbtd_patch*.inc "$BD/out/cpaac.inc" "$BD/out/hudshim.inc")"
 stale="$stale
 $(newer "$B/iap2bt" "$SHARE"/src/*.rs "$SHARE/Cargo.lock" "$SHARE/Cargo.toml")"
 [ -s "$B/libcpaac.so" ] && stale="$stale
-$(newer "$B/libcpaac.so" "$D/vendor/cpaac.c")"
+$(newer "$B/libcpaac.so" "$D/vendor/cpaac.c" "$BD/build_cpaac_zig.sh" "$D/scripts/build-socketonly-shim.sh")"
 [ -s "$B/libhudshim.so" ] && stale="$stale
-$(newer "$B/libhudshim.so" "$SHARE/hudshim/hudshim.c")"
+$(newer "$B/libhudshim.so" "$SHARE/hudshim/hudshim.c" "$BD/build_hudshim_zig.sh")"
 if [ -n "$(printf '%s' "$stale" | tr -d '\n')" ]; then
 	echo "the bundle is older than these sources (rebuild with build/iap2-bridge/make_bundle.sh):"
 	printf '%s\n' "$stale" | sed '/^$/d; s/^/  /'
