@@ -1411,6 +1411,7 @@ rm -rf "$R"/.rput.*
 # a failed mode write leaves no mode file (readers fall back to carplay), logged
 : > "$LOG"; ( run_put(){ cat > /dev/null; return 1; }; wireless_mode(){ echo both; }; stage_mode )
 [ ! -e "$R/mode" ] && command grep -q 'writing .*mode FAILED' "$LOG" && ok "stage_mode: a failed write removes the old mode file and is logged" || bad "mode fail: $(cat "$R/mode" 2>/dev/null) $(cat "$LOG")"
+rm -f "$R/mode.failed"
 # mv -T: a directory re-planted between the removal and the rename does not receive the file
 if ( cd "$W" && rm -rf mvt && mkdir -p mvt/d && : > mvt/f && ! mv -fT mvt/f mvt/d 2>/dev/null && [ -e mvt/f ] ); then
   rm -rf "$W/mvt"; rm -f "$R/mode"; mkdir -p "$R/mode"
@@ -1433,7 +1434,26 @@ echo carplay > "$R/mode"; echo mode=aa > "$OM/iap2/mode.conf"; echo old > "$R/aa
 wae; [ ! -e "$R/aa.env" ] && ok "write_aa_env mid-session: session carplay, mode.conf switched to aa -> no aa.env (as the carplay iap2bt)" || bad "session carplay wrote aa.env"
 echo both > "$R/mode"; echo mode=carplay > "$OM/iap2/mode.conf"; rm -f "$R/aa.env"
 wae; command grep -qx 'psk=sess-pass-09' "$R/aa.env" 2>/dev/null && ok "write_aa_env mid-session: session both, mode.conf switched to carplay -> aa.env still written (not deleted under a running aa/both iap2bt)" || bad "session both: aa.env $(ls -l "$R/aa.env" 2>&1)"
-rm -f "$R/aa.env" "$R/mode" "$OM/iap2/mode.conf"
+# stage_mode could not write $R/mode: mode.failed -> session_mode says carplay (as libcpaac / aawireless)
+: > "$LOG"; echo mode=both > "$OM/iap2/mode.conf"; echo aa > "$R/mode"
+( eval "$WMREAL"; usb_mounts(){ :; }; run_put(){ cat > /dev/null; return 1; }; stage_mode; echo "$WMODE" > "$W/wmode" )
+[ ! -e "$R/mode" ] && [ -f "$R/mode.failed" ] && [ "$(sm)" = carplay ] && [ "$(cat "$W/wmode")" = carplay ] && command grep -q 'FAILED - this session runs as carplay (saved: both' "$LOG" \
+  && ok "stage_mode, write failed: no mode file, mode.failed set, session_mode carplay (mode.conf says both), logged" || bad "mode.failed: $(ls "$R") sm=$(sm) $(cat "$LOG")"
+( eval "$WMREAL"; usb_mounts(){ :; }; stage_mode )
+[ ! -e "$R/mode.failed" ] && [ "$(cat "$R/mode")" = both ] && [ "$(sm)" = both ] && ok "stage_mode, written again: mode.failed removed, session_mode follows the snapshot" || bad "mode.failed not cleared: $(ls "$R")"
+# audio_bind (also run by a manual audio / wired) keeps an existing session snapshot
+abx(){ ( eval "$(extract audio_bind)"; eval "$WMREAL"; usb_mounts(){ :; }
+  FW=$W/fw.so; A=$W/acp; CPAAC_REAL=$W/real.so; CPAAC_SHA=goodsha; CPAACLOG=$W/cpaac.log
+  sha(){ [ "$1" = "$A/libcpaac.so" ] && echo goodsha || echo fwsha; }; cpaac_fw_known(){ return 0; }
+  stage_mode(){ echo staged >> "$W/staged"; WMODE=staged; }; diag_wanted(){ echo "$WMODE" > "$W/abmode"; exit 0; }
+  audio_bind "$W/lib.so" ) 2>/dev/null; }
+rm -f "$W/staged"; echo both > "$R/mode"; echo mode=aa > "$OM/iap2/mode.conf"; abx
+[ ! -e "$W/staged" ] && [ "$(cat "$W/abmode")" = both ] && [ "$(cat "$R/mode")" = both ] && ok "audio_bind mid-session: the snapshot (both) stays, no re-stage from the changed mode.conf (aa)" || bad "audio_bind restaged: $(cat "$W/staged" 2>/dev/null) mode=$(cat "$W/abmode" 2>/dev/null)"
+rm -f "$R/mode"; : > "$R/mode.failed"; rm -f "$W/staged"; abx
+[ ! -e "$W/staged" ] && [ "$(cat "$W/abmode")" = carplay ] && ok "audio_bind after a failed stage: no re-stage, carplay" || bad "audio_bind mode.failed: $(cat "$W/abmode" 2>/dev/null)"
+rm -f "$R/mode.failed"; rm -f "$W/staged"; abx
+[ "$(cat "$W/staged" 2>/dev/null)" = staged ] && ok "audio_bind with no session yet: stages the mode" || bad "audio_bind did not stage"
+rm -f "$R/aa.env" "$R/mode" "$R/mode.failed" "$OM/iap2/mode.conf"
 # only stage_mode (the snapshot) and hudshim_early (before any session) read wireless_mode() directly
 [ "$(command grep -c '\$(wireless_mode)' "$TPL")" = 2 ] && command grep -q 'WMODE=\$(wireless_mode)' "$TPL" && command grep -q '"\$(wireless_mode)" = aa ] && { L "hudshim early' "$TPL" \
   && [ "$(command grep -c '\$(session_mode)' "$TPL")" -ge 10 ] && ok "every runtime consumer (aa.env writers, waiter, buffers, bt_ui_bind, write_conf, bootrun, status) uses session_mode" || bad "wireless_mode readers: $(command grep -n '\$(wireless_mode)' "$TPL" | cut -c1-80)"
@@ -1479,8 +1499,8 @@ if [ -n "$onb" ]; then
     rm -f "$W/uib"; eval "$onb" )
   [ "$(tr '\n' ' ' < "$W/uib")" = "popup unbind bind " ] && ok "on: HMI binds wanted -> popup, then bt_ui_unbind before bt_ui_bind" || bad "on binds: $(tr '\n' ' ' < "$W/uib")"
   ( ui_off(){ return 0; }; ui_off_reason(){ echo x; }; popup_bind(){ echo popup >> "$W/uib"; }; bt_ui_unbind(){ echo unbind >> "$W/uib"; }; bt_ui_bind(){ echo bind >> "$W/uib"; }
-    rm -f "$W/uib"; eval "$onb" )
-  [ ! -s "$W/uib" ] && ok "on: ui_off -> no unbind, no bind" || bad "on with ui_off: $(cat "$W/uib")"
+    popup_unbind(){ echo popup_unbind >> "$W/uib"; }; rm -f "$W/uib"; eval "$onb" )
+  [ "$(tr '\n' ' ' < "$W/uib")" = "popup_unbind unbind " ] && ok "on: ui_off (noui set) -> live binds removed (popup_unbind, bt_ui_unbind), nothing bound" || bad "on with ui_off: $(tr '\n' ' ' < "$W/uib")"
 else bad "on: HMI bind lines not found"; fi
 wireless_mode(){ echo carplay; }; unset -f pidof chsmack aa_env_uid; no_vht_wanted(){ return 1; }
 # VHT lines in the 5 GHz configs unless no_vht

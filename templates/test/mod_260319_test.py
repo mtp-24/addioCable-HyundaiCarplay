@@ -204,6 +204,8 @@ check(fit_ok, "phone-projection card: the two wrapped notes fit their boxes (%d 
 check('"Both apply at the next Start, or the next boot with Start at boot on."' in card, "phone-projection card footer: next Start, or next boot with Start at boot on")
 check("property bool sel: root.stateSeen && root.wmode === modelData.k" in card and "root.stateSeen && root.phoneUiOn" in card,
       "phone-projection card: nothing highlighted until the first /state")
+check(re.search(r"id: phoneUiArea; anchors.fill: parent; enabled: root.stateSeen", card) is not None,
+      "phone-projection card: the phone-screen switch takes no tap before the first /state")
 check(all(x in block for x in ('"Wireless mode", true)', '"Phone-screen edits", true)', '"Start at boot", true)', '"Start-up notice", true)'))
       and "if (resync) root.refreshToggles()" in block, "Owner page: mode, phone-screen, start-at-boot and notice switches re-read /state after their call")
 check(block.index("id: projCard") > block.index('"WIRELESS CARPLAY"') and block.index("id: projCard") < block.index("STAR BUTTON"),

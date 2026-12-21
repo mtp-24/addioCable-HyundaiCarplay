@@ -457,7 +457,8 @@
                         Text { x: 22; anchors.verticalCenter: parent.verticalCenter; color: "#cfd3d8"; font.pixelSize: 24; text: "Phone-screen edits" }
                         Loader { anchors.right: parent.right; anchors.rightMargin: 18; anchors.verticalCenter: parent.verticalCenter
                                  sourceComponent: omSwitchTrack; onLoaded: item.on = Qt.binding(function() { return root.stateSeen && root.phoneUiOn && !root.phoneUiForced }) }
-                        MouseArea { id: phoneUiArea; anchors.fill: parent; onClicked: root.setPhoneUi(!root.phoneUiOn) }
+                        MouseArea { id: phoneUiArea; anchors.fill: parent; enabled: root.stateSeen   // no toggle from an unknown state
+                                    onClicked: root.setPhoneUi(!root.phoneUiOn) }
                     }
                     Text { x: 28; y: 238; width: 504; height: 46; wrapMode: Text.WordWrap; font.pixelSize: 19
                            color: root.phoneUiForced ? "#ffcf6b" : "#8a9099"

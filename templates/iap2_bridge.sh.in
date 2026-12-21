@@ -843,7 +843,9 @@ wireless_mode(){
 # payload) never takes partial effect (an AP restart writing or removing aa.env, buffers, the
 # phone-list button) - it all follows at the next boot / Start. No snapshot (or a garbled one,
 # e.g. stage_mode could not write it): the saved setting (wireless_mode).
+# stage_mode could not write it: $R/mode.failed - carplay, as libcpaac / aawireless read a missing file.
 session_mode(){
+  [ -e "$R/mode.failed" ] && { echo carplay; return 0; }
   _sm=""; read -r _sm 2>/dev/null < "$R/mode"
   case "$_sm" in carplay|aa|both) echo "$_sm" ;; *) wireless_mode ;; esac
 }
@@ -890,7 +892,13 @@ stage_mode(){
   aaenv_tmp_sweep
   # 644 + Smack '*': libcpaac / aawireless read it inside AppProjection. Not written: no mode file
   # at all, which both read as carplay (never a stale aa / both one)
-  printf '%s\n' "$WMODE" | run_put "$R/mode" 644 0 || { rm -f "$R/mode" 2>/dev/null; L "wireless mode: writing $R/mode FAILED - removed (readers fall back to carplay)"; }
+  # mode.failed (best effort): the bridge's session_mode() then says carplay too, so both sides agree
+  if printf '%s\n' "$WMODE" | run_put "$R/mode" 644 0; then rm -f "$R/mode.failed" 2>/dev/null
+  else
+    rm -f "$R/mode" "$R/mode.failed" 2>/dev/null; : > "$R/mode.failed" 2>/dev/null
+    L "wireless mode: writing $R/mode FAILED - this session runs as carplay (saved: $WMODE; libcpaac / aawireless read no file as carplay)"
+    WMODE=carplay
+  fi
   run_dir_sweep
 }
 # $R is sticky (1777): AppProjection (libcpaac / aawireless) can only unlink or rename over files it
@@ -1072,7 +1080,9 @@ audio_bind(){
   fi
   chmod 755 "$OM" "$A" "$CPAAC_REAL" "$A/libcpaac.so"; chsmack -a '_' "$OM" "$A" "$CPAAC_REAL" "$A/libcpaac.so" 2>/dev/null
   rm -f "$R/cpaac.off" "$R/cpaac.diag"; : > "$CPAACLOG"; chmod 666 "$CPAACLOG"; chsmack -a '*' "$CPAACLOG" 2>/dev/null
-  stage_mode; L "wireless mode: $WMODE ($R/mode)"
+  # boot / on staged the session already: a manual audio / wired mid-session keeps that snapshot
+  if [ -e "$R/mode" ] || [ -e "$R/mode.failed" ]; then WMODE=$(session_mode); else stage_mode; fi
+  L "wireless mode: $WMODE ($R/mode)"
   if diag_wanted; then : > "$R/cpaac.diag"; chmod 644 "$R/cpaac.diag"; chsmack -a '*' "$R/cpaac.diag" 2>/dev/null; L "shim diagnostics: ON (cpaac.diag)"; fi
   write_ids
   # runtime fix candidates: display descriptor override (DPI) and playout margin (pops), taken
@@ -2589,7 +2599,8 @@ on)
   stage_mode
   audio_up && AUDIO_OK=1 || AUDIO_OK=0   # first: it restarts AppProjection (the receiver), before anything waits on port 7000
   hudshim_up
-  if ui_off; then L "HMI binds (popup text, phone-list CarPlay button): off ($(ui_off_reason))"
+  # off: binds from an earlier Start / boot go too (the switch says "applies at the next Start")
+  if ui_off; then L "HMI binds (popup text, phone-list CarPlay button): off ($(ui_off_reason)) - live ones removed"; popup_unbind; bt_ui_unbind
   else popup_bind; bt_ui_unbind; bt_ui_bind; fi   # re-bind: the button icon follows a changed mode
   patch_vbtd || { L "vbtd patch step failed - nothing else started"; finish FAILED "vbtd patch step failed - see iap2-bridge-on.log"; }
   restart_vbtd; smack_state
