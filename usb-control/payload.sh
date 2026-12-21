@@ -242,7 +242,8 @@ if [ -n "$UNINST_MARK" ]; then
 	umount -l /app/lib/libCarPlayAppFramework.so 2>/dev/null || true
 	umount -l /usr/lib/libdlt.so.2.17.0 2>/dev/null || true
 	rm -rf /rw_data/om/iap2 /rw_data/om/a /rw_data/om/b /rw_data/om/mm /rw_data/om/audio /rw_data/om/history /rw_data/om/flight-last-session
-	rm -f /rw_data/om/ev-soc /rw_data/om/vbt-capture.log /rw_data/om/cpaac-live.log /rw_data/om/iap2bt.log /rw_data/om/flight-recorder.log /rw_data/om/iap2-*.log
+	rm -f /rw_data/om/ev-soc /rw_data/om/vbt-capture.log /rw_data/om/cpaac-live.log /rw_data/om/iap2bt.log /rw_data/om/flight-recorder.log /rw_data/om/iap2-*.log \
+		/rw_data/om/hud-census*.txt /rw_data/om/menu-disabled.log
 	rmdir /rw_data/om 2>/dev/null || true
 	rm -f "$usb_root/deploy" "$usb_root/collect" "$usb_root/collect-keep" "$usb_root/flight-box" 2>/dev/null
 	for _um in "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll] "$usb_root"/[Uu][Nn][Ii][Nn][Ss][Tt][Aa][Ll][Ll].[Tt][Xx][Tt]; do

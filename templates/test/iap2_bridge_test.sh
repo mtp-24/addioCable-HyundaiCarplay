@@ -375,6 +375,21 @@ if [ -n "$heb" ]; then
   command sleep 5; [ -e "$W/synced" ] && ok "hudshimearly: still syncs, in the background" || bad "hudshimearly never ran sync"
 else bad "hudshimearly branch not found"; fi
 
+# census_rotate: the previous boots' census files are kept (newest .1, oldest .5), before micommanager starts
+need census_rotate
+C=$W/hco; rm -rf "$C"; mkdir -p "$C"
+( OM=$C; census_rotate ) > /dev/null 2>&1
+[ -z "$(ls "$C")" ] && ok "census_rotate: nothing to do without a census file" || bad "census_rotate created: $(ls "$C")"
+echo cur > "$C/hud-census.txt"; for n in 1 2 3 4 5; do echo "b$n" > "$C/hud-census.$n.txt"; done
+( OM=$C; LOG=$C/log; census_rotate ) > /dev/null 2>&1
+[ "$(cat "$C/hud-census.1.txt")" = cur ] && [ "$(cat "$C/hud-census.2.txt")" = b1 ] && [ "$(cat "$C/hud-census.5.txt")" = b4 ] && [ ! -e "$C/hud-census.txt" ] && [ ! -e "$C/hud-census.6.txt" ] \
+  && ok "census_rotate: current becomes .1, older ones shift, the oldest (.5) is dropped" || bad "census_rotate: $(cd "$C" && for f in hud-census*; do printf '%s=%s ' "$f" "$(cat "$f")"; done)"
+rm -rf "$C"; mkdir -p "$C"; echo cur > "$C/hud-census.txt"; echo b2 > "$C/hud-census.2.txt"
+( OM=$C; LOG=$C/log; census_rotate ) > /dev/null 2>&1
+[ "$(cat "$C/hud-census.1.txt")" = cur ] && [ "$(cat "$C/hud-census.3.txt")" = b2 ] && [ ! -e "$C/hud-census.2.txt" ] && ok "census_rotate: gaps in the numbering are fine" || bad "census_rotate gap: $(ls "$C")"
+echo "$heb" | command grep -q 'census_rotate; hudshim_early;' && ok "hudshimearly: rotates the census before binding the filter" || bad "hudshimearly does not call census_rotate first"
+rm -rf "$C"
+
 # the early unit: ordering only, before micom, skipped unless autostart or once (systemd 225 '|' = OR)
 UNIT=$(dirname "$TPL")/../build/iap2-bridge/out/om-hudshim-early.service
 if [ -f "$UNIT" ]; then

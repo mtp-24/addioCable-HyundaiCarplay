@@ -1042,6 +1042,18 @@ hudshim_armed(){
   [ -f "$OM/iap2/autostart" ] || [ -f "$OM/iap2/once" ] || return 1
   [ ! -f "$OM/iap2/nohudshim" ] && [ ! -f "$OM/iap2/wiredboot" ]
 }
+# The filter census (libhudshim, /rw_data/om/iap2/hudcensus) restarts at every micommanager start and
+# rewrites $OM/hud-census.txt 30 s later, so keep the previous boots' files before it loads: the
+# newest earlier boot is hud-census.1.txt, the oldest kept is .5. Renames on the same filesystem only.
+census_rotate(){
+  [ -f "$OM/hud-census.txt" ] || return 0
+  i=4
+  while [ "$i" -ge 1 ]; do
+    [ -f "$OM/hud-census.$i.txt" ] && mv -f "$OM/hud-census.$i.txt" "$OM/hud-census.$((i + 1)).txt" 2>/dev/null
+    i=$((i - 1))
+  done
+  mv -f "$OM/hud-census.txt" "$OM/hud-census.1.txt" 2>/dev/null && L "census: the previous boot's file is kept as hud-census.1.txt"
+}
 hudshim_early(){
   [ -n "${HUDSHIM_SHA:-}" ] || { L "hudshim early: this build has no libhudshim - nothing to do"; return 0; }
   [ -f "$OM/iap2/autostart" ] || [ -f "$OM/iap2/once" ] || { L "hudshim early: autostart off - left stock"; return 0; }
@@ -2030,7 +2042,7 @@ crashwatch)   # started by bootrun: the patched vbtd's crash-loop watch (vbtd_cr
   ;;
 hudshimearly)
   # the counter is already fsync'd before the bind; never block the unit (and micommanager) on a sync
-  UP=1; LOG=$OM/iap2-hudshim.log; : > "$LOG"; hudshim_early; (sync > /dev/null 2>&1 &); exit 0
+  UP=1; LOG=$OM/iap2-hudshim.log; : > "$LOG"; census_rotate; hudshim_early; (sync > /dev/null 2>&1 &); exit 0
   ;;
 hudshimwait)
   UP=1; LOG=$OM/iap2-hudshim.log; hudshim_wait; sync 2>/dev/null; exit 0
@@ -2421,7 +2433,8 @@ uninstall)
   menu_key_remove
   rm -rf "$OM/menu" /run/om-menu
   clear_run_dir
-  rm -f "$OM/ev-soc" "$OM/vbt-capture.log" "$OM/cpaac-live.log" "$OM/iap2bt.log" "$OM/flight-recorder.log" "$OM"/iap2-*.log
+  rm -f "$OM/ev-soc" "$OM/vbt-capture.log" "$OM/cpaac-live.log" "$OM/iap2bt.log" "$OM/flight-recorder.log" "$OM"/iap2-*.log \
+    "$OM"/hud-census*.txt "$OM/menu-disabled.log"
   rmdir "$OM" 2>/dev/null || true
   sync 2>/dev/null || true
   [ "$NOREBOOT" -eq 1 ] && [ -n "$was_ro" ] && { mount -o remount,ro / 2>/dev/null || true; }
