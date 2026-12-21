@@ -58,13 +58,13 @@ method=${line%% *}; rest=${line#* }; url=${rest%% *}
 path=${url%%\?*}; q=""
 case "$url" in *\?*) q=${url#*\?} ;; esac
 
-P_t=""; P_on=""; P_op=""; P_b64=""; P_ms=""; P_wait=""; P_mark=""; P_set=""
+P_t=""; P_on=""; P_op=""; P_b64=""; P_ms=""; P_wait=""; P_mark=""; P_set=""; P_n=""
 OIFS=$IFS; IFS='&'
 for kv in $q; do
   k=${kv%%=*}; v=""; [ "$k" != "$kv" ] && v=${kv#*=}
   case "$k" in
     t) P_t=$v ;; on) P_on=$v ;; op) P_op=$v ;; b64) P_b64=$v ;; ms) P_ms=$v ;;
-    wait) P_wait=$v ;; mark) P_mark=$v ;; set) P_set=$v ;;
+    wait) P_wait=$v ;; mark) P_mark=$v ;; set) P_set=$v ;; n) P_n=$v ;;
   esac
 done
 IFS=$OIFS
@@ -147,6 +147,35 @@ case "$path" in
     onoff_param
     if [ "$P_on" = 1 ]; then reply 200 "$(sh "$D/om_canlog.sh" on 2>&1 | tail -n 1)"
     else reply 200 "$(sh "$D/om_canlog.sh" off 2>&1 | tail -n 1)"; fi
+    ;;
+  /pagefull)   # the bound home screen found no free cell for Owner / Logs on the last menu page
+    case "$P_n" in [1-9]) ;; *) reply 400 "n=1..9" ;; esac
+    last=$(cat "$RUN/pagefull.n" 2>/dev/null); echo "$P_n" > "$RUN/pagefull.n"
+    # One pop-up per boot (and after each menu-on). The marker $RUN/pagefull.shown is taken
+    # atomically (up to 4 handlers run at once) and stays empty while om_popup.sh is trying (about
+    # 20 s when NotificationManager is missing, up to about 80 s when it is registered but does not
+    # answer: 20 tries of up to 3 s reply timeout + 1 s); it gets "shown" on success. A failed pop-up (NotificationManager not up yet early in
+    # boot) gives it back, so the home screen's next repeat tries again - after 3 failures it is kept
+    # as "gave-up" and logged once. Answers: "noted" = took the marker, the pop-up is starting;
+    # "pending" = the pop-up is being tried; "already" = shown (or given up): the home screen stops
+    # repeating only on "already". Logged when the marker is taken or the count changes.
+    if ( set -C; : > "$RUN/pagefull.shown" ) 2>/dev/null; then
+      mlog "$MLOG/menu.log" "home screen: the last menu page is full - $P_n of the Owner/Logs entries not shown (move an icon to another page)"
+      "$SS" sh -c '. "$1/om_lib.sh"
+        if sh "$1/om_popup.sh" "Owner menu" "Owner menu: the last home-screen menu page is full - move an icon to another page to make room for Owner and Logs" 12000; then
+          echo shown > "$2/pagefull.shown"
+        else
+          f=$(cat "$2/pagefull.fails" 2>/dev/null); case "$f" in ""|*[!0-9]*) f=0 ;; esac; f=$((f + 1)); echo "$f" > "$2/pagefull.fails"
+          if [ "$f" -ge 3 ]; then
+            echo gave-up > "$2/pagefull.shown"
+            mlog "$MLOG/menu.log" "home screen: the last menu page is full - the pop-up failed $f times, not trying again this boot"
+          else rm -f "$2/pagefull.shown"; fi
+        fi' om_pagefull "$D" "$RUN" </dev/null >/dev/null 2>&1 &
+      reply 200 "noted"
+    fi
+    [ "$P_n" = "$last" ] || mlog "$MLOG/menu.log" "home screen: the last menu page is full - now $P_n of the Owner/Logs entries not shown"
+    [ -s "$RUN/pagefull.shown" ] && reply 200 "already"
+    reply 200 "pending"
     ;;
   /popup)
     t=$(b64dec "$P_b64" 2048) || reply 400 "b64= missing or not base64"

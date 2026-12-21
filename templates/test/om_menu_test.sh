@@ -31,6 +31,8 @@ grep -qiE 'AppPHEVModel|evBattery|charging|precond' "$SRC/home_260319.qml.in" &&
 # ---------------------------------------------------------------- handler: stubs
 cat > "$P/om_popup.sh" <<EOF
 #!/bin/sh
+[ -f "$W/popup.slow" ] && sleep 2
+[ -f "$W/popup.fail" ] && { echo fail >> "$W/popup.failed"; exit 1; }
 printf '%s|%s|%s\n' "\$1" "\$2" "\$3" >> "$W/popup.calls"
 EOF
 cat > "$P/om_runfile.sh" <<EOF
@@ -96,6 +98,39 @@ rm -f "$W/run.calls"
 grep -q 'runfile refused' "$M/log/om_svc.log" && ok "/runfile refusals are logged" || bad "/runfile refusal log"
 unset OM_PROC_MOUNTS
 
+# /pagefull: the home screen found no free cell on the last menu page - logged, one pop-up until re-armed
+[ "$(code "GET /pagefull?t=$TOK&n=0 HTTP/1.1")" = 400 ] && [ "$(code "GET /pagefull?t=$TOK&n=12 HTTP/1.1")" = 400 ] && [ "$(code "GET /pagefull?t=$TOK&n=1x HTTP/1.1")" = 400 ] && ok "/pagefull: n must be 1..9" || bad "pagefull n validation"
+[ "$(code "GET /pagefull?n=2 HTTP/1.1")" = 403 ] && ok "/pagefull needs the token" || bad "pagefull without token"
+pfl(){ grep -c 'last menu page is full' "$M/log/menu.log" 2>/dev/null; }
+pfreset(){ rm -f "$R/pagefull.shown" "$R/pagefull.n" "$R/pagefull.fails" "$W/popup.calls" "$W/popup.failed" "$W/popup.fail" "$W/popup.slow"; }
+pfreset; l0=$(pfl); b=$(body "GET /pagefull?t=$TOK&n=2 HTTP/1.1"); waitfor "$W/popup.calls" 30; waitfor "$R/pagefull.shown" 30
+[ "$b" = noted ] && grep -q '^Owner menu|Owner menu: the last home-screen menu page is full - move an icon to another page to make room for Owner and Logs|' "$W/popup.calls" \
+  && [ "$(pfl)" = $((l0 + 1)) ] && grep -q 'the last menu page is full - 2 of the Owner/Logs entries not shown' "$M/log/menu.log" && [ "$(cat "$R/pagefull.shown")" = shown ] \
+  && ok "/pagefull: takes the marker -> 'noted', logged once, the pop-up shown, marker 'shown'" || bad "pagefull: $b $(cat "$W/popup.calls" 2>/dev/null)"
+rm -f "$W/popup.calls"; b=$(body "GET /pagefull?t=$TOK&n=2 HTTP/1.1"); sleep 0.5
+[ "$b" = already ] && [ ! -s "$W/popup.calls" ] && [ "$(pfl)" = $((l0 + 1)) ] && ok "/pagefull again, same count: 'already', no pop-up, no log line" || bad "second pagefull: $b, $(pfl) log lines"
+b=$(body "GET /pagefull?t=$TOK&n=1 HTTP/1.1"); sleep 0.3
+[ "$b" = already ] && [ ! -s "$W/popup.calls" ] && [ "$(pfl)" = $((l0 + 2)) ] && grep -q 'now 1 of the Owner/Logs entries not shown' "$M/log/menu.log" && ok "/pagefull with a changed count: 'already', logged, no pop-up" || bad "pagefull count change: $b, $(pfl) log lines"
+# a slow pop-up that fails: "pending" while it is tried (never "already"), then the marker is given back
+pfreset; : > "$W/popup.fail"; : > "$W/popup.slow"; b1=$(body "GET /pagefull?t=$TOK&n=1 HTTP/1.1"); sleep 0.5; b2=$(body "GET /pagefull?t=$TOK&n=1 HTTP/1.1")
+waitfor "$W/popup.failed" 50; sleep 0.3
+[ "$b1" = noted ] && [ "$b2" = pending ] && [ ! -e "$R/pagefull.shown" ] && ok "/pagefull while a slow pop-up is tried: 'pending'; after it fails the marker is given back" || bad "slow failing pop-up: $b1 / $b2, marker $(cat "$R/pagefull.shown" 2>/dev/null || echo none)"
+rm -f "$W/popup.slow" "$W/popup.failed"; b=$(body "GET /pagefull?t=$TOK&n=1 HTTP/1.1"); waitfor "$W/popup.failed" 30; sleep 0.3
+[ "$b" = noted ] && [ ! -e "$R/pagefull.shown" ] && [ "$(cat "$R/pagefull.fails")" = 2 ] && ok "/pagefull repeated after a failed pop-up: 'noted' again (second failure counted)" || bad "pagefull retry after failure: $b"
+rm -f "$W/popup.fail" "$W/popup.calls"; b=$(body "GET /pagefull?t=$TOK&n=1 HTTP/1.1"); waitfor "$W/popup.calls" 30; waitfor "$R/pagefull.shown" 30
+[ "$b" = noted ] && [ "$(grep -c 'last home-screen menu page is full' "$W/popup.calls" 2>/dev/null)" = 1 ] && [ "$(cat "$R/pagefull.shown")" = shown ] && ok "/pagefull: the pop-up works on the next repeat and is shown" || bad "pagefull shown after failures ($b)"
+b=$(body "GET /pagefull?t=$TOK&n=1 HTTP/1.1"); [ "$b" = already ] && ok "/pagefull once shown: 'already' (the home screen stops repeating)" || bad "pagefull after shown: $b"
+# three failed pop-ups: given up for this boot, logged once, answered "already"
+pfreset; : > "$W/popup.fail"; l1=$(grep -c 'not trying again this boot' "$M/log/menu.log")
+for i in 1 2 3; do rm -f "$W/popup.failed"; b=$(body "GET /pagefull?t=$TOK&n=1 HTTP/1.1"); [ "$b" = noted ] || bad "give-up round $i: $b"; waitfor "$W/popup.failed" 30; sleep 0.3; done
+b=$(body "GET /pagefull?t=$TOK&n=1 HTTP/1.1"); rm -f "$W/popup.failed"; b2=$(body "GET /pagefull?t=$TOK&n=1 HTTP/1.1"); sleep 0.5
+[ "$b" = already ] && [ "$b2" = already ] && [ "$(cat "$R/pagefull.shown")" = gave-up ] && [ ! -e "$W/popup.failed" ] \
+  && [ "$(grep -c 'not trying again this boot' "$M/log/menu.log")" = $((l1 + 1)) ] && ok "/pagefull: after 3 failed pop-ups it gives up for this boot ('already', logged once, no 4th try)" || bad "pagefull give-up: $b / $b2, marker $(cat "$R/pagefull.shown" 2>/dev/null)"
+pfreset
+for i in 1 2 3 4; do body "GET /pagefull?t=$TOK&n=3 HTTP/1.1" > "$W/pf.$i" & done; wait; waitfor "$W/popup.calls" 30; sleep 0.5
+[ "$(grep -c 'last home-screen menu page is full' "$W/popup.calls" 2>/dev/null)" = 1 ] && [ "$(cat "$W"/pf.? | grep -cx noted)" = 1 ] && [ "$(cat "$W"/pf.? | grep -cxE 'already|pending')" = 3 ] \
+  && ok "/pagefull: 4 reports at once give one pop-up, one 'noted' (atomic marker)" || bad "concurrent pagefull: $(grep -c . "$W/popup.calls" 2>/dev/null) pop-ups, $(cat "$W"/pf.? | tr '\n' ' ')"
+pfreset
 # /carplay calls our bridge, /notice toggles our flag
 printf '#!/bin/sh\necho "$1" >> %s\n' "$W/bridge.calls" > "$W/bridge.sh"; export OM_BRIDGE=$W/bridge.sh
 [ "$(code "GET /carplay?t=$TOK&op=status HTTP/1.1")" = 200 ] && waitfor "$W/bridge.calls" 30 && grep -qx status "$W/bridge.calls" && ok "/carplay op=status runs iap2_bridge.sh status" || bad "/carplay status"

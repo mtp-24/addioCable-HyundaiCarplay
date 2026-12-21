@@ -1161,6 +1161,12 @@ menu_bootrun_busy && bad "bootrun busy with autostart off" || ok "menu_bootrun_b
 kill "$bp" 2>/dev/null; wait "$bp" 2>/dev/null; menu_bootrun_busy && bad "dead bootrun still busy" || ok "menu_bootrun_busy: bootrun gone (stale pid file) -> go"
 sleep 30 & op=$!; echo "$op" > "$R/bootrun.pid"; menu_bootrun_busy && bad "pid of another process taken as bootrun" || ok "menu_bootrun_busy: a pid file naming another process -> go"
 kill "$op" 2>/dev/null; rm -f "$OM/iap2/autostart"; R=$R_SAVE
+MO=$W/menuon.txt; awk '/^menu-on\)/,/^  ;;$/' "$TPL" > "$MO"
+lb=$(grep -n 'menu-bind' "$MO" | head -n 1 | cut -d: -f1); lr=$(grep -n 'rm -f "\$MRUN/pagefull.shown"' "$MO" | head -n 1 | cut -d: -f1); ls_=$(grep -n 'menu_svc start' "$MO" | head -n 1 | cut -d: -f1)
+[ -n "$lb" ] && [ -n "$lr" ] && [ -n "$ls_" ] && [ "$lb" -lt "$lr" ] && [ "$lr" -lt "$ls_" ] && [ "$(grep -c 'pagefull.shown' "$MO")" = 1 ] \
+  && ok "menu-on: re-arms the 'last menu page is full' pop-up after the bind, just before the helper starts" || bad "menu-on pagefull re-arm order: bind $lb rm $lr start $ls_"
+lk=$(grep -n 'pgrep -f om_pagefull' "$MO" | head -n 1 | cut -d: -f1)
+[ -n "$lk" ] && [ -n "$lr" ] && [ "$lb" -lt "$lk" ] && [ "$lk" -lt "$lr" ] && grep -q 'kill -- "-\$p"' "$MO" && ok "menu-on: a still-running pagefull pop-up job (its own process group) is killed before the re-arm" || bad "menu-on pagefull job kill: kill $lk rm $lr"
 mo=$(awk '/^menu-on\)/,/^  ;;$/' "$TPL"); case "$mo" in *'durable_set "$MENU_TRIAL" 0'*'menu_unbind; }'*menu-bind*'MENU_HOMEFAIL=1; rm -f "$MENU/enabled"'*) ok "menu-on: trial reset, an existing bind undone before the fresh bake + bind, enabled removed when the home screen does not come back" ;; *) bad "menu-on order" ;; esac
 # bounded steps and the boot hook
 t0=$(date +%s); { menu_bounded 1 sh -c 'sleep 20'; } 2>/dev/null; rc=$?; t1=$(date +%s)

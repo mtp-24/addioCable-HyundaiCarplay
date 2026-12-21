@@ -40,8 +40,22 @@ def once(s, old, new, what):
     return s.replace(old, new)
 
 
+def page_with_missing(page):
+    """upstream's PAGE plus `extraMissing`: how many extra entries found no free cell (0 when all fit)"""
+    page = once(page, "    property var extraEntries: []\n", "    property var extraEntries: []\n"
+                "    property int extraMissing: 0   // MOD 260319: extra entries with no free cell on this page\n", "PAGE extraEntries")
+    # set once per rebuild (no 0-then-N pair of change signals): the early return reports 0, also for
+    # a page model with no rows yet (not "full")
+    page = once(page, "        extraModel.clear()\n        if (!extraEntries || extraEntries.length === 0 || !pageModel)\n            return\n",
+                "        extraModel.clear()\n        if (!extraEntries || extraEntries.length === 0 || !pageModel || pageModel.getCount() === 0) {\n"
+                "            extraMissing = 0\n            return\n        }\n", "PAGE early return")
+    page = once(page, "            extraModel.append(e)\n        }\n    }\n",
+                "            extraModel.append(e)\n        }\n        extraMissing = extraEntries.length - next\n    }\n", "PAGE loop end")
+    return page
+
+
 def patch_page(s, page):
-    return once(s, "    model: pageModel\n", "    model: pageModel\n" + page, "QMenuPageNoDrag")
+    return once(s, "    model: pageModel\n", "    model: pageModel\n" + page_with_missing(page), "QMenuPageNoDrag")
 
 
 def patch_item(s):
@@ -61,12 +75,34 @@ def home_has_menu(s):
     return s.count(TAP) == 3 and s.count(IDX) == 3 and s.count("import AppHome_Enum 1.0\n") == 1
 
 
+def page_instances(s):
+    """the bodies of the QMenuPageNoDrag { ... } instances in a home file (brace matched)"""
+    out = []
+    for m in re.finditer(r"\bQMenuPageNoDrag\s*\{", s):
+        i, depth = m.end(), 1
+        while i < len(s) and depth:
+            depth += {"{": 1, "}": -1}.get(s[i], 0)
+            i += 1
+        out.append(s[m.end():i - 1])
+    return out
+
+
 def patch_home(s, block):
+    # what the patch adds must not be there already (a different firmware is refused here, not at load)
+    assert "onTotalPagesNormalModeChanged" not in s, "home: the stock root already handles totalPagesNormalMode changes"
+    assert len(page_instances(s)) == 3, "home: not three QMenuPageNoDrag instances"
+    for inst in page_instances(s):
+        for h in ("Component.onCompleted", "Component.onDestruction", "onExtraMissingChanged", "ownerWho"):
+            assert h not in inst, "home: a QMenuPageNoDrag instance already has " + h
     s = once(s, "import AppHome_Enum 1.0\n", "import AppHome_Enum 1.0\n"
              "import Qt.labs.folderlistmodel 2.1      // MOD owner-menu: Run from USB lists the stick\n", "home imports")
     s = s.replace(TAP, "root.ownerMenuTapped(_itemID)   // MOD owner-menu")
     s = s.replace(IDX, IDX + "                    extraEntries: allMenuIndex === totalPagesNormalMode - 1"
-                             " ? root.ownerEntries : []   // MOD owner-menu\n")
+                             " ? root.ownerEntries : []   // MOD owner-menu\n"
+                             "                    property int ownerWho: 0   // MOD owner-menu: this instance, for the last-page-full report\n"
+                             "                    onExtraMissingChanged: if (ownerWho > 0) root.ownerRoom(allMenuIndex, ownerWho, extraMissing)   // MOD owner-menu\n"
+                             "                    Component.onCompleted: { ownerWho = root.ownerNewWho(); root.ownerRoom(allMenuIndex, ownerWho, extraMissing) }   // MOD owner-menu\n"
+                             "                    Component.onDestruction: root.ownerGone(allMenuIndex, ownerWho)   // MOD owner-menu\n")
     assert "id: root" in s and "id: homepage" in s and "function getPageDisplayListModel" in s, "home layout differs"
     i = s.rstrip().rfind("}")
     return s[:i] + block + s[i:]

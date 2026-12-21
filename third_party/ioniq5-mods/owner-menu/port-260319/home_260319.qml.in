@@ -32,6 +32,40 @@
         catch (e) { done(false, "error: " + e, -1) }
     }
 
+    // no free cell left on the last menu page for Owner / Logs. Each page instance reports its own
+    // count under its own number (on creation and on change); when it is destroyed (a swiped-away
+    // delegate) its entry goes, but only if no newer instance of that page has reported since. 5 s
+    // after the last report the CURRENT last page's count is read (a page model fills in steps): no
+    // entry = unknown, nothing changes; 0 = room (a later count above 0 is reported again - the
+    // helper still shows its pop-up only once per boot and after each menu-on); N > 0 = reported.
+    // The helper answers "noted" (took the pop-up marker, the pop-up is starting), "pending" (the
+    // pop-up is being tried) or "already" (shown, or given up after 3 failures); on anything but
+    // "already" - or a failed request - the report is repeated 60 s later.
+    property var ownerMissingByPage: ({})
+    property int ownerSent: 0
+    property int ownerWhoNext: 0
+    function ownerNewWho() { root.ownerWhoNext = root.ownerWhoNext + 1; return root.ownerWhoNext }
+    function ownerRoom(page, who, n) { root.ownerMissingByPage[page] = { who: who, n: n }; ownerRoomTimer.restart() }
+    function ownerGone(page, who) {
+        var e = root.ownerMissingByPage[page]
+        if (e && e.who === who) delete root.ownerMissingByPage[page]
+    }
+    onTotalPagesNormalModeChanged: ownerRoomTimer.restart()
+    Timer { id: ownerRoomTimer; interval: 5000; repeat: false
+            onTriggered: {
+                var e = root.ownerMissingByPage[root.totalPagesNormalMode - 1]
+                if (!e) return
+                if (e.n <= 0) { root.ownerSent = 0; ownerRetry.stop(); return }
+                if (e.n === root.ownerSent) return
+                root.ownerSent = e.n
+                root.svcGet("/pagefull", "n=" + e.n, function(ok, text, status) {
+                    if (ok && text.indexOf("already") === 0) ownerRetry.stop()
+                    else ownerRetry.restart()
+                })
+            } }
+    Timer { id: ownerRetry; interval: 60000; repeat: false
+            onTriggered: { root.ownerSent = 0; ownerRoomTimer.restart() } }
+
     function showPage(p)
     {
         ownerPanel.visible = (p === "owner")

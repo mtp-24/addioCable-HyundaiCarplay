@@ -2267,6 +2267,15 @@ menu-on)
   menu_bounded 15 sh "$0" menu-bind || { menu_unbind; L "bind step failed or timed out - see menu/log/menu.log"; }
   MENU_NB=$(cat "$MRUN/bound" 2>/dev/null | grep -c .)
   if [ "$MENU_NB" -gt 0 ]; then
+    # a pagefull pop-up job still running (setsid: the helper's stop does not reach it) must not touch
+    # the reset below. Only ours: argv is exactly sh -c <script> om_pagefull <dir> $MRUN (a pgrep -f
+    # match alone could be any shell whose text names it); it leads its own group, so the group goes
+    for p in $(pgrep -f om_pagefull 2>/dev/null); do
+      [ "$p" -gt 1 ] && [ "$p" != "$$" ] || continue
+      [ "$(tr '\n\000' ' \n' < "/proc/$p/cmdline" 2>/dev/null | sed -n '4p;6p' | tr '\n' ' ')" = "om_pagefull $MRUN " ] || continue
+      kill -- "-$p" 2>/dev/null || kill "$p" 2>/dev/null
+    done
+    rm -f "$MRUN/pagefull.shown" "$MRUN/pagefull.n" "$MRUN/pagefull.fails"   # a full last menu page is told again by the restarted home screen
     menu_svc start
     if ! menu_restart_home; then
       menu_svc stop; MENU_NB=0; MENU_HOMEFAIL=1; rm -f "$MENU/enabled"
