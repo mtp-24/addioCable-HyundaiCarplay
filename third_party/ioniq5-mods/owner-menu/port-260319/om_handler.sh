@@ -137,8 +137,8 @@ case "$path" in
       mlog "$SLOG" "wireless mode: writing $P_m FAILED"
       reply 200 "wireless mode: saving FAILED - unchanged ($(mode_name "$(mode_saved)"))"
     fi
-    mlog "$SLOG" "wireless mode: $P_m (next boot)"
-    msg="Wireless mode: $(mode_name "$P_m") $(printf '\342\200\224') applies at the next boot"
+    mlog "$SLOG" "wireless mode: $P_m (from the next boot / Start)"
+    msg="Wireless mode: $(mode_name "$P_m") $(printf '\342\200\224') $(when_text)"
     "$SS" sh "$D/om_popup.sh" "Owner menu" "$msg" 6000 </dev/null >/dev/null 2>&1 &
     if ms=$(mode_stick); then
       reply 200 "$msg - but the USB stick's iap2_mode.conf ($(mode_name "$ms")) overrides it while it is plugged in"
@@ -148,9 +148,10 @@ case "$path" in
   /phoneui)   # phone-screen edits (phone-list CarPlay / AA button + wireless pop-up text): $OM/iap2/noui
     onoff_param
     [ -d "$OM/iap2" ] || reply 200 "wireless CarPlay (addioCable) is not installed"
-    if [ "$P_on" = 1 ]; then rm -f "$OM/iap2/noui"; else : > "$OM/iap2/noui"; fi
+    rm -f "$OM/iap2/noui"   # also when switching off: a planted link is replaced, never written through
+    [ "$P_on" = 1 ] || : > "$OM/iap2/noui"
     mlog "$SLOG" "phone-screen edits: $(phoneui_saved)"
-    m="phone-screen edits: $(phoneui_saved) (takes effect at the next boot)"
+    m="phone-screen edits: $(phoneui_saved) ($(when_text))"
     [ "$(phoneui_forced)" = stick ] && m="$m - but iap2_noui on the USB stick keeps them off while it is plugged in"
     reply 200 "$m"
     ;;

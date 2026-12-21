@@ -129,15 +129,20 @@ mode_stick(){
   done
   return 1
 }
+# when_text: when a saved setting takes effect - bootrun only starts (and reads it) with Start at boot on
+when_text(){ [ -f "$OM/iap2/autostart" ] && echo "applies at the next boot (or Start)" || echo "applies at the next Start"; }
 mode_name(){ case "$1" in aa) echo "Android Auto" ;; both) echo "CarPlay + Android Auto" ;; *) echo "CarPlay" ;; esac; }
-# mode_put <carplay|aa|both>: $OM/iap2/mode.conf = "mode=<m>", root 644, written to a temporary file
-# in the same directory (fsync'd), then renamed over it
+# mode_put <carplay|aa|both>: $OM/iap2/mode.conf = "mode=<m>", root 644, Smack '*', written to a
+# temporary file in the same directory (fsync'd), then renamed over it
 mode_put(){
   case "$1" in carplay|aa|both) ;; *) return 1 ;; esac
   _mt=$(mktemp "$OM/iap2/.mode.conf.XXXXXX" 2>/dev/null) || return 1
   if printf 'mode=%s\n' "$1" | dd of="$_mt" conv=fsync 2>/dev/null; then
     chown 0:0 "$_mt" 2>/dev/null
-    chmod 644 "$_mt" && mv -f "$_mt" "$OM/iap2/mode.conf" && return 0
+    chmod 644 "$_mt" && label "$_mt"   # Smack '*', as payload.sh's open_smack gives mode.conf
+    # mv -T: a directory (or a link to one) at mode.conf is replaced, never moved into
+    { [ -L "$OM/iap2/mode.conf" ] || [ -d "$OM/iap2/mode.conf" ]; } && rm -rf "$OM/iap2/mode.conf"
+    mv -fT "$_mt" "$OM/iap2/mode.conf" && [ -f "$OM/iap2/mode.conf" ] && [ ! -L "$OM/iap2/mode.conf" ] && return 0
   fi
   rm -f "$_mt"; return 1
 }

@@ -23,6 +23,7 @@ L(){ echo "$*" >> "$LOG"; }
 alive(){ [ -n "$1" ] && [ -r "/proc/$1/stat" ] && ! awk '{exit ($3 == "Z") ? 0 : 1}' "/proc/$1/stat"; }
 # the wireless mode (upstream 870e415): CarPlay unless a test says otherwise; VHT lines on
 wireless_mode(){ echo carplay; }; no_vht_wanted(){ return 1; }
+session_mode(){ wireless_mode; }   # the real one (snapshot in $R/mode) is tested in the wireless-mode section
 
 # ---------------------------------------------------------------- stop_bridge
 need stop_bridge
@@ -1258,7 +1259,7 @@ if [ -f "$PAY" ]; then
 else echo "SKIP  payload menu-off (not found at $PAY)"; fi
 
 # ---------------------------------------------------------------- wireless mode / aa.env / VHT (upstream 870e415, merged)
-need usb_mounts wireless_mode no_vht_wanted aa_env_uid run_put aaenv_tmp_sweep aa_env_clear aa_env_put aa_env_defer stop_pidfiles pidfile_pat run_dir_sweep
+need usb_mounts wireless_mode session_mode no_vht_wanted aa_env_uid run_put aaenv_tmp_sweep aa_env_clear aa_env_put aa_env_defer stop_pidfiles pidfile_pat run_dir_sweep
 OM=$W/wmom; rm -rf "$OM"; mkdir -p "$OM/iap2"; R=$W/wmrun; rm -rf "$R"; mkdir -p "$R"
 usb_mounts(){ [ -n "${WM_STICK:-}" ] && echo "$WM_STICK"; }
 WM_STICK=""; [ "$(wireless_mode)" = carplay ] && ok "wireless_mode: nothing configured -> carplay (the Sportage behaviour stays)" || bad "default mode $(wireless_mode)"
@@ -1418,6 +1419,24 @@ if ( cd "$W" && rm -rf mvt && mkdir -p mvt/d && : > mvt/f && ! mv -fT mvt/f mvt/
   rm -rf "$R/mode"
 else echo "SKIP  mv -T not supported here"; fi
 : > "$W/uid_known"
+# session_mode: after stage_mode everything follows the session snapshot $R/mode, not a mode.conf
+# changed mid-session (Owner menu / payload); no or a garbled snapshot -> the saved setting
+WMREAL=$(extract wireless_mode)
+sm(){ ( eval "$WMREAL"; usb_mounts(){ :; }; session_mode ); }
+echo mode=both > "$OM/iap2/mode.conf"
+echo aa > "$R/mode"; [ "$(sm)" = aa ] && ok "session_mode: the snapshot (aa) wins over a changed mode.conf (both)" || bad "session_mode snapshot: $(sm)"
+echo garbled > "$R/mode"; [ "$(sm)" = both ] && ok "session_mode: a garbled snapshot -> wireless_mode() (mode.conf)" || bad "session_mode garbled: $(sm)"
+rm -f "$R/mode"; [ "$(sm)" = both ] && ok "session_mode: no snapshot -> wireless_mode() (mode.conf)" || bad "session_mode missing: $(sm)"
+# write_aa_env (ap_keeper / ap_finish path) mid-session: follows $R/mode
+wae(){ ( eval "$WMREAL"; usb_mounts(){ :; }; ap_freq(){ echo 5745; }; ap_chan(){ :; }; AP_SSID=T-CarPlay; AP_PSK=sess-pass-09; write_aa_env ); }
+echo carplay > "$R/mode"; echo mode=aa > "$OM/iap2/mode.conf"; echo old > "$R/aa.env"; chmod 600 "$R/aa.env"
+wae; [ ! -e "$R/aa.env" ] && ok "write_aa_env mid-session: session carplay, mode.conf switched to aa -> no aa.env (as the carplay iap2bt)" || bad "session carplay wrote aa.env"
+echo both > "$R/mode"; echo mode=carplay > "$OM/iap2/mode.conf"; rm -f "$R/aa.env"
+wae; command grep -qx 'psk=sess-pass-09' "$R/aa.env" 2>/dev/null && ok "write_aa_env mid-session: session both, mode.conf switched to carplay -> aa.env still written (not deleted under a running aa/both iap2bt)" || bad "session both: aa.env $(ls -l "$R/aa.env" 2>&1)"
+rm -f "$R/aa.env" "$R/mode" "$OM/iap2/mode.conf"
+# only stage_mode (the snapshot) and hudshim_early (before any session) read wireless_mode() directly
+[ "$(command grep -c '\$(wireless_mode)' "$TPL")" = 2 ] && command grep -q 'WMODE=\$(wireless_mode)' "$TPL" && command grep -q '"\$(wireless_mode)" = aa ] && { L "hudshim early' "$TPL" \
+  && [ "$(command grep -c '\$(session_mode)' "$TPL")" -ge 10 ] && ok "every runtime consumer (aa.env writers, waiter, buffers, bt_ui_bind, write_conf, bootrun, status) uses session_mode" || bad "wireless_mode readers: $(command grep -n '\$(wireless_mode)' "$TPL" | cut -c1-80)"
 rm -f "$R/aa.env"; echo foreign > "$R/aa.env.tmp"; chown 4321 "$R/aa.env.tmp"
 aa_env_put T-CarPlay plant-pass-88 02:00:00:00:00:01 5745; [ "$(stat -c %u "$R/aa.env")" = 0 ] && command grep -qx 'psk=plant-pass-88' "$R/aa.env" && ok "aa_env_put: a foreign aa.env.tmp is not reused" || bad "foreign tmp: $(stat -c %u "$R/aa.env")"
 rm -f "$W/uid_known" "$R/aa.env"
@@ -1468,7 +1487,7 @@ wireless_mode(){ echo carplay; }; unset -f pidof chsmack aa_env_uid; no_vht_want
 command grep -q 'echo "p2p_go_vht=1"' "$TPL" && command grep -q 'if ! no_vht_wanted; then' "$TPL" && ok "conf_5 / ap_up_saved add p2p_go_ht40/p2p_go_vht unless no_vht" || bad "VHT lines missing"
 # the CarPlay-only worker keeps the stock socket buffers; AA modes raise them
 afb=$(awk '/^ap_finish\(\)/{p=1} p{print} p && /^}/{exit}' "$TPL")
-echo "$afb" | command grep -q 'rmem_max' && echo "$afb" | command grep -q '"$(wireless_mode)" = carplay ] ||' && ok "ap_finish raises rmem/wmem only outside carplay mode" || bad "ap_finish buffers: $(echo "$afb" | command grep -n mem_max)"
+echo "$afb" | command grep -q 'rmem_max' && echo "$afb" | command grep -q '"$(session_mode)" = carplay ] ||' && ok "ap_finish raises rmem/wmem only outside carplay mode" || bad "ap_finish buffers: $(echo "$afb" | command grep -n mem_max)"
 OM=$W/om
 
 # ---------------------------------------------------------------- payload deploy: the wireless mode marker

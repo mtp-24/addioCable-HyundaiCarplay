@@ -192,6 +192,20 @@ for want in ('root.ownerCall("/mode", "m=" + k', 'root.ownerCall("/phoneui", on 
              '{ k: "aa", label: "Android Auto" }', '{ k: "both", label: "Both" }', 'text: "Phone-screen edits"',
              'st["modestick"]', 'st["phoneuiforced"] === "stick"', 'Forced off by iap2_noui on the USB stick.'):
     check(want in block, "Owner page block has: " + want)
+# wrapped notes: an estimated line count (average glyph 0.55 em, line 1.2 em) fits their height
+import math
+wraps = re.findall(r"Text \{ x: 28; y: [0-9]+; width: ([0-9]+); height: ([0-9]+); wrapMode: Text.WordWrap;[^\n]*font.pixelSize: ([0-9]+)\n(?:[^\n]*\n)*?\s*text: ([^\n]+)", card)
+fit_ok = len(wraps) == 2
+for tw, th, fs, txt in wraps:
+    longest = max(len(t) for t in re.findall(r'"([^"]*)"', txt))
+    nl = math.ceil(longest * 0.55 * int(fs) / int(tw))
+    fit_ok = fit_ok and nl * int(fs) * 1.2 <= int(th)
+check(fit_ok, "phone-projection card: the two wrapped notes fit their boxes (%d found)" % len(wraps))
+check('"Both apply at the next Start, or the next boot with Start at boot on."' in card, "phone-projection card footer: next Start, or next boot with Start at boot on")
+check("property bool sel: root.stateSeen && root.wmode === modelData.k" in card and "root.stateSeen && root.phoneUiOn" in card,
+      "phone-projection card: nothing highlighted until the first /state")
+check(all(x in block for x in ('"Wireless mode", true)', '"Phone-screen edits", true)', '"Start at boot", true)', '"Start-up notice", true)'))
+      and "if (resync) root.refreshToggles()" in block, "Owner page: mode, phone-screen, start-at-boot and notice switches re-read /state after their call")
 check(block.index("id: projCard") > block.index('"WIRELESS CARPLAY"') and block.index("id: projCard") < block.index("STAR BUTTON"),
       "phone-projection card sits right after the wireless CarPlay card (visible without scrolling)")
 

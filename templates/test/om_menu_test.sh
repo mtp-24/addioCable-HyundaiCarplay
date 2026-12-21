@@ -147,12 +147,18 @@ for bad_m in "" AA CarPlay "aa%20" "both;reboot" "carplay&m=x" "../x" "%61a"; do
 done
 [ "$(code "GET /mode?t=$TOK HTTP/1.1")" = 400 ] && [ ! -e "$OM/iap2/mode.conf" ] && ok "/mode: anything but m=carplay|aa|both (case, spaces, ;, a 2nd m=, %-escapes, missing) is 400, nothing written" || bad "/mode whitelist"
 [ "$(code "GET /mode?t=0123456789abcdef0123456789abcdee&m=aa HTTP/1.1")" = 403 ] && [ ! -e "$OM/iap2/mode.conf" ] && ok "/mode with a wrong token: 403, nothing written" || bad "/mode token"
-rm -f "$W/popup.calls"; b=$(body "GET /mode?t=$TOK&m=aa HTTP/1.1"); waitfor "$W/popup.calls" 30
+mkdir -p "$W/sbin"; printf '#!/bin/sh\necho "$*" >> %s\n' "$W/chsmack.calls" > "$W/sbin/chsmack"; chmod +x "$W/sbin/chsmack"; OPATH=$PATH; PATH=$W/sbin:$PATH
+rm -f "$W/popup.calls" "$W/chsmack.calls"; b=$(body "GET /mode?t=$TOK&m=aa HTTP/1.1"); waitfor "$W/popup.calls" 30
+grep -q "^-a \* $OM/iap2/\.mode\.conf\." "$W/chsmack.calls" 2>/dev/null && ok "/mode: the new mode.conf gets Smack '*' before the rename (as payload.sh's open_smack)" || bad "/mode smack: $(cat "$W/chsmack.calls" 2>/dev/null)"
+PATH=$OPATH
 EM=$(printf '\342\200\224')
 [ "$(cat "$OM/iap2/mode.conf")" = mode=aa ] && [ "$(stat -c %a/%u "$OM/iap2/mode.conf")" = 644/0 ] && [ -z "$(ls -A "$OM/iap2" | grep '^\.mode')" ] \
   && ok "/mode m=aa: mode.conf = 'mode=aa', root 644, no temporary left" || bad "/mode aa: $(cat "$OM/iap2/mode.conf" 2>/dev/null) $(stat -c %a/%u "$OM/iap2/mode.conf" 2>/dev/null) $(ls -A "$OM/iap2")"
-[ "$b" = "Wireless mode: Android Auto $EM applies at the next boot" ] && grep -qx "Owner menu|Wireless mode: Android Auto $EM applies at the next boot|6000" "$W/popup.calls" \
-  && ok "/mode: the reply and the pop-up say 'Wireless mode: Android Auto - applies at the next boot'" || bad "/mode popup: $b / $(cat "$W/popup.calls" 2>/dev/null)"
+[ "$b" = "Wireless mode: Android Auto $EM applies at the next Start" ] && grep -qx "Owner menu|Wireless mode: Android Auto $EM applies at the next Start|6000" "$W/popup.calls" \
+  && ok "/mode, Start at boot off: the reply and the pop-up say 'Wireless mode: Android Auto - applies at the next Start'" || bad "/mode popup: $b / $(cat "$W/popup.calls" 2>/dev/null)"
+: > "$OM/iap2/autostart"; rm -f "$W/popup.calls"; b=$(body "GET /mode?t=$TOK&m=aa HTTP/1.1"); waitfor "$W/popup.calls" 30; rm -f "$OM/iap2/autostart"
+[ "$b" = "Wireless mode: Android Auto $EM applies at the next boot (or Start)" ] && grep -q "|Wireless mode: Android Auto $EM applies at the next boot (or Start)|" "$W/popup.calls" \
+  && ok "/mode, Start at boot on: '... applies at the next boot (or Start)'" || bad "/mode autostart text: $b"
 [ "$(sv mode)" = aa ] && [ "$(sv modestick)" = none ] && ok "/state: mode=aa modestick=none" || bad "/state mode: $(sv mode) $(sv modestick)"
 i1=$(stat -c %i "$OM/iap2/mode.conf"); echo keep > "$W/mvictim"
 code "GET /mode?t=$TOK&m=both HTTP/1.1" >/dev/null; i2=$(stat -c %i "$OM/iap2/mode.conf")
@@ -179,27 +185,37 @@ export OM_PROC_MOUNTS=$W/mounts   # /media/usbT as the stick (from the /runfile 
 printf 'mode=both\r\n' > /media/usbT/iap2_mode.conf
 [ "$(sv mode)" = aa ] && [ "$(sv modestick)" = both ] && ok "/state: a stick iap2_mode.conf is reported as modestick=both (saved mode=aa kept)" || bad "/state stick: $(sv mode)/$(sv modestick)"
 b=$(body "GET /mode?t=$TOK&m=carplay HTTP/1.1")
-case "$b" in "Wireless mode: CarPlay $EM applies at the next boot - but the USB stick's iap2_mode.conf (CarPlay + Android Auto) overrides it while it is plugged in") ok "/mode with a stick override: saved, and the reply says the stick overrides it" ;; *) bad "/mode stick reply: $b" ;; esac
+case "$b" in "Wireless mode: CarPlay $EM applies at the next Start - but the USB stick's iap2_mode.conf (CarPlay + Android Auto) overrides it while it is plugged in") ok "/mode with a stick override: saved, and the reply says the stick overrides it" ;; *) bad "/mode stick reply: $b" ;; esac
 [ "$(cat "$OM/iap2/mode.conf")" = mode=carplay ] && [ "$(cat /media/usbT/iap2_mode.conf | tr -d '\r')" = mode=both ] && ok "  ...mode.conf written, the stick file left alone" || bad "stick override write"
 printf 'mode=\n' > /media/usbT/iap2_mode.conf; [ "$(sv modestick)" = none ] && ok "/state: a stick iap2_mode.conf without a value does not override (as wireless_mode())" || bad "empty stick mode: $(sv modestick)"
 rm -f /media/usbT/iap2_mode.conf
 mv "$OM/iap2" "$OM/iap2.away"; b=$(body "GET /mode?t=$TOK&m=aa HTTP/1.1"); mv "$OM/iap2.away" "$OM/iap2"
 case "$b" in *"not installed"*) [ "$(cat "$OM/iap2/mode.conf")" = mode=carplay ] && ok "/mode without addioCable installed: says so, nothing written" || bad "not installed wrote" ;; *) bad "/mode not installed: $b" ;; esac
-grep -q 'wireless mode: aa (next boot)' "$M/log/om_svc.log" && ok "/mode is logged" || bad "/mode log"
+grep -q 'wireless mode: aa (from the next boot / Start)' "$M/log/om_svc.log" && ok "/mode is logged" || bad "/mode log"
+# a directory, or a link to one, at mode.conf: replaced by a regular file (mv -T), its target untouched
+mkdir -p "$W/mvdir"; echo keep > "$W/mvdir/f"
+rm -f "$OM/iap2/mode.conf"; mkdir -p "$OM/iap2/mode.conf/sub"; code "GET /mode?t=$TOK&m=both HTTP/1.1" >/dev/null
+[ -f "$OM/iap2/mode.conf" ] && [ "$(cat "$OM/iap2/mode.conf")" = mode=both ] && ok "/mode: a directory at mode.conf is replaced by the file" || bad "/mode dir: $(ls -la "$OM/iap2" | tr '\n' ' ')"
+rm -rf "$OM/iap2/mode.conf"; ln -s "$W/mvdir" "$OM/iap2/mode.conf"; code "GET /mode?t=$TOK&m=aa HTTP/1.1" >/dev/null
+[ -f "$OM/iap2/mode.conf" ] && [ ! -L "$OM/iap2/mode.conf" ] && [ "$(cat "$OM/iap2/mode.conf")" = mode=aa ] && [ "$(ls -A "$W/mvdir")" = f ] && [ -z "$(ls -A "$OM/iap2" | grep '^\.mode')" ] \
+  && ok "/mode: a link to a directory at mode.conf is replaced, the directory untouched, no temporary left" || bad "/mode dirlink: $(ls -la "$OM/iap2" "$W/mvdir" | tr '\n' ' ')"
 rm -f "$OM/iap2/mode.conf"
 # /phoneui: the phone-screen edits (popup_bind + bt_ui_bind), off while $OM/iap2/noui exists
 for bad_v in "" 2 yes "1;x"; do c=$(code "GET /phoneui?t=$TOK&on=$bad_v HTTP/1.1"); [ "$c" = 400 ] || bad "/phoneui on='$bad_v': $c"; done
 [ ! -e "$OM/iap2/noui" ] && ok "/phoneui: on= other than 0/1 is 400, nothing changed" || bad "/phoneui validation"
 [ "$(sv phoneui)" = on ] && [ "$(sv phoneuiforced)" = none ] && ok "/state: phoneui=on phoneuiforced=none by default" || bad "phoneui default"
 b=$(body "GET /phoneui?t=$TOK&on=0 HTTP/1.1")
-[ -f "$OM/iap2/noui" ] && [ "$(sv phoneui)" = off ] && [ "$b" = "phone-screen edits: off (takes effect at the next boot)" ] && ok "/phoneui on=0: creates \$OM/iap2/noui (the file ui_off_reason checks), state off" || bad "/phoneui off: $b"
+[ -f "$OM/iap2/noui" ] && [ "$(sv phoneui)" = off ] && [ "$b" = "phone-screen edits: off (applies at the next Start)" ] && ok "/phoneui on=0: creates \$OM/iap2/noui (the file ui_off_reason checks), state off" || bad "/phoneui off: $b"
 b=$(body "GET /phoneui?t=$TOK&on=1 HTTP/1.1")
-[ ! -e "$OM/iap2/noui" ] && [ "$(sv phoneui)" = on ] && [ "$b" = "phone-screen edits: on (takes effect at the next boot)" ] && ok "/phoneui on=1: removes it, state on" || bad "/phoneui on: $b"
+[ ! -e "$OM/iap2/noui" ] && [ "$(sv phoneui)" = on ] && [ "$b" = "phone-screen edits: on (applies at the next Start)" ] && ok "/phoneui on=1: removes it, state on" || bad "/phoneui on: $b"
 : > /media/usbT/iap2_noui
 [ "$(sv phoneuiforced)" = stick ] && ok "/state: iap2_noui on a stick -> phoneuiforced=stick" || bad "phoneui stick state"
 b=$(body "GET /phoneui?t=$TOK&on=1 HTTP/1.1")
 case "$b" in *"iap2_noui on the USB stick keeps them off"*) [ -f /media/usbT/iap2_noui ] && ok "/phoneui with a stick iap2_noui: the reply says it is forced off; the stick file is left alone" || bad "stick noui removed" ;; *) bad "/phoneui stick reply: $b" ;; esac
 rm -f /media/usbT/iap2_noui "$OM/iap2/noui"
+echo keep > "$W/nvictim"; ln -s "$W/nvictim" "$OM/iap2/noui"; code "GET /phoneui?t=$TOK&on=0 HTTP/1.1" >/dev/null
+[ -f "$OM/iap2/noui" ] && [ ! -L "$OM/iap2/noui" ] && [ "$(cat "$W/nvictim")" = keep ] && ok "/phoneui on=0: a symlink at noui is replaced, not written through" || bad "/phoneui symlink: victim=$(cat "$W/nvictim")"
+rm -f "$OM/iap2/noui"
 unset OM_PROC_MOUNTS
 if [ -f "$TPLF" ]; then
   uor=$(awk '/^ui_off_reason\(\)\{/{p=1} p{print} p && /^\}/{exit}' "$TPLF")

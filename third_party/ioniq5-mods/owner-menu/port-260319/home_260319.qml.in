@@ -268,12 +268,14 @@
         })
     }
     Timer { interval: 5000; repeat: true; triggeredOnStart: true; running: !root.stateSeen; onTriggered: root.refreshToggles() }
-    function ownerCall(path, query, label)
+    // resync: re-read /state when the call is done (ok or not), so a switch shows what was saved
+    function ownerCall(path, query, label, resync)
     {
         ownerStatus.text = label + " ..."
         root.svcGet(path, query, function(ok, text, status) {
             ownerStatus.text = ok ? (text.length ? text.replace(/\s+$/, "") : (label + " sent"))
                                   : (label + ": no helper service (status " + status + ")")
+            if (resync) root.refreshToggles()
         })
     }
 
@@ -283,12 +285,12 @@
     {
         if (k !== "carplay" && k !== "aa" && k !== "both") return
         root.wmode = k
-        root.ownerCall("/mode", "m=" + k, "Wireless mode")
+        root.ownerCall("/mode", "m=" + k, "Wireless mode", true)
     }
     function setPhoneUi(on)
     {
         root.phoneUiOn = on
-        root.ownerCall("/phoneui", on ? "on=1" : "on=0", "Phone-screen edits")
+        root.ownerCall("/phoneui", on ? "on=1" : "on=0", "Phone-screen edits", true)
     }
 
     // ---- star button: what the home screen does itself (pp_method=owner, cp_method=home) ----
@@ -413,7 +415,7 @@
                                  sourceComponent: omSwitchTrack; onLoaded: item.on = Qt.binding(function() { return root.cpBootOn }) }
                         MouseArea { id: bootRowArea; anchors.fill: parent
                             onClicked: { root.cpBootOn = !root.cpBootOn
-                                         root.ownerCall("/carplay", root.cpBootOn ? "op=autostart1" : "op=autostart0", "Start at boot") } }
+                                         root.ownerCall("/carplay", root.cpBootOn ? "op=autostart1" : "op=autostart0", "Start at boot", true) } }
                     }
                     Rectangle {
                         x: 28; y: 252; width: 544; height: 60; radius: 12
@@ -423,7 +425,7 @@
                                  sourceComponent: omSwitchTrack; onLoaded: item.on = Qt.binding(function() { return root.noticeOn }) }
                         MouseArea { id: noticeRowArea; anchors.fill: parent
                             onClicked: { root.noticeOn = !root.noticeOn
-                                         root.ownerCall("/notice", root.noticeOn ? "on=1" : "on=0", "Start-up notice") } }
+                                         root.ownerCall("/notice", root.noticeOn ? "on=1" : "on=0", "Start-up notice", true) } }
                     }
                     Text { x: 28; y: 322; color: "#8a9099"; font.pixelSize: 19; text: "Both switches apply at the next boot." }
                 }
@@ -439,8 +441,8 @@
                     Repeater {
                         model: [ { k: "carplay", label: "CarPlay" }, { k: "aa", label: "Android Auto" }, { k: "both", label: "Both" } ]
                         Rectangle {
-                            property bool sel: root.wmode === modelData.k
-                            x: 28 + index * 172; y: 96; width: 160; height: 64; radius: 12
+                            property bool sel: root.stateSeen && root.wmode === modelData.k   // none until /state is read
+                            x: 28 + index * 172; y: 92; width: 160; height: 64; radius: 12
                             color: sel ? (wmArea.pressed ? "#1f9e71" : "#27c08a") : (wmArea.pressed ? "#2a6f8f" : "#1f222a")
                             border.width: sel ? 0 : 1; border.color: "#2d313a"
                             Text { anchors.centerIn: parent; color: parent.sel ? "#06130d" : "#e6e8ea"; font.pixelSize: 22
@@ -449,19 +451,20 @@
                         }
                     }
                     Rectangle {
-                        x: 28; y: 178; width: 504; height: 60; radius: 12
+                        x: 28; y: 170; width: 504; height: 60; radius: 12
                         opacity: root.phoneUiForced ? 0.5 : 1.0
                         color: phoneUiArea.pressed ? "#1b1e25" : "#17191f"; border.width: 1; border.color: "#262a33"
                         Text { x: 22; anchors.verticalCenter: parent.verticalCenter; color: "#cfd3d8"; font.pixelSize: 24; text: "Phone-screen edits" }
                         Loader { anchors.right: parent.right; anchors.rightMargin: 18; anchors.verticalCenter: parent.verticalCenter
-                                 sourceComponent: omSwitchTrack; onLoaded: item.on = Qt.binding(function() { return root.phoneUiOn && !root.phoneUiForced }) }
+                                 sourceComponent: omSwitchTrack; onLoaded: item.on = Qt.binding(function() { return root.stateSeen && root.phoneUiOn && !root.phoneUiForced }) }
                         MouseArea { id: phoneUiArea; anchors.fill: parent; onClicked: root.setPhoneUi(!root.phoneUiOn) }
                     }
-                    Text { x: 28; y: 246; width: 504; height: 50; wrapMode: Text.WordWrap; font.pixelSize: 19
+                    Text { x: 28; y: 238; width: 504; height: 46; wrapMode: Text.WordWrap; font.pixelSize: 19
                            color: root.phoneUiForced ? "#ffcf6b" : "#8a9099"
                            text: root.phoneUiForced ? "Forced off by iap2_noui on the USB stick."
                                                     : "CarPlay / Android Auto button in the Bluetooth phone list, and the wireless pop-up text." }
-                    Text { x: 28; y: 316; width: 504; color: "#8a9099"; font.pixelSize: 19; text: "Both apply at the next boot." }
+                    Text { x: 28; y: 292; width: 504; height: 50; wrapMode: Text.WordWrap; color: "#8a9099"; font.pixelSize: 19
+                           text: "Both apply at the next Start, or the next boot with Start at boot on." }
                 }
                 // --- card: the star button (om_starkey.sh; all off until verified on this car) ---
                 Rectangle {

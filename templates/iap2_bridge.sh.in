@@ -699,7 +699,7 @@ ap_finish(){
   write_aa_env
   { echo 0 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6; } 2>/dev/null
   # 4 MB socket buffer limits for the Android Auto video stream (:5288); CarPlay-only leaves them stock
-  [ "$(wireless_mode)" = carplay ] || { echo 4194304 > /proc/sys/net/core/rmem_max; echo 4194304 > /proc/sys/net/core/wmem_max; } 2>/dev/null
+  [ "$(session_mode)" = carplay ] || { echo 4194304 > /proc/sys/net/core/rmem_max; echo 4194304 > /proc/sys/net/core/wmem_max; } 2>/dev/null
   R_ "--- wlan0 ---"; wpa_st >> "$LOG"; iw dev wlan0 info >> "$LOG" 2>&1; ip addr show dev wlan0 >> "$LOG" 2>&1
   fw_up
   L "firewall: INPUT on wlan0 accepted from $AP_NET + fe80::/10, DHCP (udp 67-68), mDNS (udp 5353)"
@@ -838,6 +838,15 @@ wireless_mode(){
     *) echo carplay ;;
   esac
 }
+# session_mode: the mode this session started with - the snapshot stage_mode writes to $R/mode at
+# boot / on. Everything after stage_mode uses it, so a mode.conf changed mid-session (Owner menu,
+# payload) never takes partial effect (an AP restart writing or removing aa.env, buffers, the
+# phone-list button) - it all follows at the next boot / Start. No snapshot (or a garbled one,
+# e.g. stage_mode could not write it): the saved setting (wireless_mode).
+session_mode(){
+  _sm=""; read -r _sm 2>/dev/null < "$R/mode"
+  case "$_sm" in carplay|aa|both) echo "$_sm" ;; *) wireless_mode ;; esac
+}
 # run_put <file in $R> <mode> <uid>: stdin -> the file, safely in the world-writable (1777) $R. A plain
 # `>` would write into whatever another user pre-created there (a file it owns and may later change,
 # or a symlink). Written in a fresh root-only directory (mktemp -d: mode 700, unpredictable name),
@@ -920,7 +929,7 @@ aa_env_uid(){
   echo "$_au"
 }
 aa_env_put(){   # aa_env_put <ssid> <psk> <bssid> <freq>; rc 1 = failed, 2 = deferred (AppProjection uid unknown), 3 = carplay mode (none wanted)
-  if [ "$(wireless_mode)" = carplay ]; then aa_env_clear; return 3; fi
+  if [ "$(session_mode)" = carplay ]; then aa_env_clear; return 3; fi
   mkdir -p "$R" 2>/dev/null
   # a direct write supersedes a pending waiter (not when the waiter itself writes)
   [ -n "${_AAENV_SELF:-}" ] || { stop_pidfiles aaenv; rm -f "$R/aaenv.pid" 2>/dev/null; }
@@ -963,7 +972,7 @@ aa_env_defer(){
   echo $! | run_put "$R/aaenv.pid" 644 0 || L "AA env: writing $R/aaenv.pid FAILED"
 }
 write_aa_env(){
-  [ "$(wireless_mode)" = carplay ] && { aa_env_clear; return 0; }
+  [ "$(session_mode)" = carplay ] && { aa_env_clear; return 0; }
   _bssid=$(tr A-F a-f 2>/dev/null < /sys/class/net/wlan0/address)
   if [ -n "$_bssid" ] && [ "$_bssid" != "$(cat "$OM/iap2/wlan0.mac" 2>/dev/null)" ]; then
     mkdir -p "$OM/iap2" 2>/dev/null
@@ -982,7 +991,7 @@ write_aa_env(){
   esac
 }
 prestage_aa_env_saved(){
-  [ "$(wireless_mode)" = carplay ] && { aa_env_clear; return 0; }
+  [ "$(session_mode)" = carplay ] && { aa_env_clear; return 0; }
   _ps_ssid=$(sed -n 's/^ssid=//p' "$CONF" 2>/dev/null | head -1)
   _ps_psk=$(sed -n 's/^passphrase=//p' "$CONF" 2>/dev/null | head -1)
   _ps_bssid=$(tr A-F a-f 2>/dev/null < /sys/class/net/wlan0/address)
@@ -1182,7 +1191,7 @@ hudshim_off_reason(){
   for m in $(usb_mounts); do [ -f "$m/iap2_nohudshim" ] && { echo "$m/iap2_nohudshim"; return; }; done
 }
 hudshim_wanted(){
-  [ "$(wireless_mode)" = aa ] && return 1
+  [ "$(session_mode)" = aa ] && return 1
   [ -n "$(hudshim_off_reason)" ] && return 1
   return 0
 }
@@ -1348,7 +1357,7 @@ hudshim_summary(){
 
 summary(){
   R_ ""; R_ "===== milestones (iap2bt state) ====="; cat "$R/state" >> "$LOG" 2>/dev/null
-  R_ "  wireless mode: $(wireless_mode)"
+  R_ "  wireless mode: $(session_mode)"
   R_ "===== bridge log: key lines ====="
   grep -E 'MFi|receiver /info|deviceID|CarPlayStartSession will|ListenSPP|ConnectSPP|SPP connection|starting iAP2|new connection|BRINGUP|iAP2 <-|tunnel|AA |aa_wpp|aa_projection|FATAL|FAILED|DROPPED|session ended|\[link\]' "$BLOG" 2>/dev/null | tail -80 >> "$LOG"
   R_ "  RX records: $(grep -c ' RX ch=' "$BLOG" 2>/dev/null)   TX writes: $(grep -c ' TX len=' "$BLOG" 2>/dev/null)"
@@ -1429,7 +1438,7 @@ wifi_iface=wlan0
 airplay_ports=$PORTS
 fifo=$R/rx
 state_file=$R/state
-mode=$(wireless_mode)
+mode=$(session_mode)
 connect_after_bt=1
 EOF
     ev_fuel_lines
@@ -1950,7 +1959,7 @@ notice_unbind(){
 # Inserts a native-styled CarPlay icon button on each paired phone row that calls iap2bt's
 # loopback trigger (127.0.0.1:7099/switch?addr=<MAC>) to launch ConnectSPP on that phone.
 bt_ui_bind(){
-  _wm=$(wireless_mode)
+  _wm=$(session_mode)
   case "$_wm" in
     aa)   _icn="imagePath.img_projection_android_n"; _ics="imagePath.img_projection_android_s" ;;
     both) _icn="imagePath.img_projection_nor"; _ics="imagePath.img_projection_sel" ;;
@@ -2412,7 +2421,7 @@ connect_early=20"
     # mode.conf; the boot-only connect lines are added below
     sed -e '/^ev=/d' -e '/^fuel=/d' -e '/^hud_profile=/d' -e '/^mode=/d' -e '/^connect_after_bt=/d' -e '/^connect_early=/d' \
       "$BOOTC" | psk_write "$CONF"; ev_fuel_lines >> "$CONF"; ev_fuel_note
-    printf 'mode=%s\n' "$(wireless_mode)" >> "$CONF"
+    printf 'mode=%s\n' "$(session_mode)" >> "$CONF"
     # the phone connects Bluetooth but does not open iAP2 itself (cold start 2026-11-28): one
     # car-side connect 1 s after its Bluetooth is up, and 20 s after our listen as the backstop
     printf '%s\n' "$BOOT_CONNECT" >> "$CONF"
@@ -2587,7 +2596,7 @@ on)
   ap_up
   ensure_ll6
   CH=$(ap_chan); CH=${CH:-6}
-  if [ "$(wireless_mode)" != aa ]; then
+  if [ "$(session_mode)" != aa ]; then
     i=0; RX=$(port_owner 7000)
     while [ -z "$RX" ] && [ $i -lt 15 ]; do sleep 2; i=$((i+1)); RX=$(port_owner 7000); done
     [ -n "$RX" ] && L "receiver: port 7000 listened on by $RX" || L "nothing listens on port 7000 after 30 s - the bridge keeps asking"
@@ -2598,9 +2607,9 @@ on)
   ap_on_air && [ "${AUDIO_OK:-1}" = 1 ] && boot_cache_save   # a run whose shim was reverted does not re-arm start at boot
   # extra bridge settings (persistent or stick, e.g. link_max_packet=4096, hud_tty=/dev/ttyS1)
   append_extra_boot on
-  L "bridge config: ssid='$AP_SSID' channel=$CH airplay_ports=$PORTS mode=$(wireless_mode)"
+  L "bridge config: ssid='$AP_SSID' channel=$CH airplay_ports=$PORTS mode=$(session_mode)"
   dhcp_up
-  if [ "$(wireless_mode)" != aa ]; then
+  if [ "$(session_mode)" != aa ]; then
     R_ "===== MFi self-test (read-only) ====="; "$B/iap2bt" mfi-test "$CONF" >> "$LOG" 2>&1
     R_ "===== receiver identity ====="; "$B/iap2bt" info-test "$CONF" >> "$LOG" 2>&1
   fi
