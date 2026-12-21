@@ -16,5 +16,6 @@ int cpaac_teardown_wireless_session(void);
 /* Entry points provided by aawireless.c */
 void aaw_init(const char *exe);
 int aaw_force_disconnect(void);
+void aaw_before_connect(int fd);   /* deferred SO_RCVBUF of an unbound socket, before connect() */
 
 #endif /* AAWIRELESS_H */

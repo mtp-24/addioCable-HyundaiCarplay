@@ -114,13 +114,24 @@ pub async fn request_ctrl_disconnect(sock_path: &str, label: &str) -> bool {
         Ok::<_, std::io::Error>(String::from_utf8_lossy(&buf[..n]).into_owned())
     })
     .await;
-    if let Ok(Ok(reply)) = io_res {
-        if reply.contains("OK") {
+    match io_res {
+        Ok(Ok(reply)) if reply.trim_end() == "OK" => {
             crate::log!("switch: {label} active session torn down via {sock_path}");
-            return true;
+            true
+        }
+        Ok(Ok(reply)) => {
+            crate::log!("switch: {label} control socket {sock_path} did not tear down (reply {:?})", reply.trim_end());
+            false
+        }
+        Ok(Err(e)) => {
+            crate::log!("switch: {label} control socket {sock_path}: {e}");
+            false
+        }
+        Err(_) => {
+            crate::log!("switch: {label} control socket {sock_path}: no reply in 800 ms");
+            false
         }
     }
-    false
 }
 
 /// Classify raw initial RFCOMM payload bytes as CarPlay (iAP2) or Android Auto (WPP).
@@ -687,6 +698,18 @@ mod tests {
         });
 
         assert!(request_ctrl_disconnect(sock_path.to_str().unwrap(), "Android Auto").await);
+        srv.await.expect("server task");
+        let _ = std::fs::remove_file(&sock_path);
+
+        // a shim that did nothing answers NOOP: not taken as a teardown
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind ctrl sock");
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 32];
+            let _ = s.read(&mut buf).await.expect("read");
+            s.write_all(b"NOOP\n").await.expect("write");
+        });
+        assert!(!request_ctrl_disconnect(sock_path.to_str().unwrap(), "CarPlay").await);
         srv.await.expect("server task");
         let _ = std::fs::remove_file(&sock_path);
     }

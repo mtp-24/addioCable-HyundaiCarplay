@@ -2850,6 +2850,7 @@ EXPORT int connect(int fd, const struct sockaddr *addr, socklen_t len)
 	static ConnectFn real;
 	if (!real) real = (ConnectFn)next("connect");
 	if (!real) return -1;
+	aaw_before_connect(fd);
 	if (addr && addr->sa_family == AF_UNIX && len > offsetof(struct sockaddr_un, sun_path)) {
 		const struct sockaddr_un *u = (const struct sockaddr_un *)addr;
 		size_t max_path = len - offsetof(struct sockaddr_un, sun_path);
@@ -3127,8 +3128,10 @@ static void *cp_ctrl_thread(void *arg)
 		/* only an explicit DISCONNECT ends the session; an empty or timed-out read is a no-op */
 		if (strstr(cmd, "DISCONNECT") != NULL) {
 			(void)cpaac_teardown_wireless_session();
+			(void)!write(cfd, "OK\n", 3);
+		} else {
+			(void)!write(cfd, "NOOP\n", 5);   /* nothing done: not an acknowledgement */
 		}
-		(void)!write(cfd, "OK\n", 3);
 		close(cfd);
 	}
 	return NULL;

@@ -1297,7 +1297,34 @@ rm -f "$W/ap_up" "$R/aa.env"; aa_env_defer T-CarPlay not-a-real-key 02:00:00:00:
 [ "$(stat -c %a "$R/aa.env" 2>/dev/null)" = 600 ] && command grep -qx 'ssid=T-CarPlay' "$R/aa.env" && command grep -q 'AA env staged after AppProjection started' "$LOG" && ok "aa_env_defer: aa.env 600 written once AppProjection runs" || bad "deferred write: $(stat -c %a "$R/aa.env" 2>/dev/null) $(cat "$LOG")"
 sleep 1; [ ! -e "$R/aaenv.pid" ] && ok "aa_env_defer: the waiter ends and removes its pid file" || bad "aaenv.pid left"
 ! command grep -q not-a-real-key "$LOG" && ok "aa.env staging logs no passphrase" || bad "aa.env passphrase in the log"
-rm -f "$W/ap_up"; eval "$(extract aa_env_uid)"
+rm -f "$W/ap_up"
+# round 2: a superseding defer kills the old waiter; a direct put stops a pending waiter (newer psk
+# survives); the waiter only writes when pidof sees AppProjection, the direct put needs the uid only
+alivep(){ [ -n "$1" ] && kill -0 "$1" 2>/dev/null && ! awk '{exit ($3 == "Z") ? 0 : 1}' "/proc/$1/stat" 2>/dev/null; }
+aa_env_uid(){ [ -e "$W/uid_known" ] && echo 0; }
+AA_ENV_WAIT=30; rm -f "$W/ap_up" "$W/uid_known" "$R/aa.env" "$R/aaenv.pid"
+aa_env_defer T-CarPlay old-pass-11 02:00:00:00:00:01 5745; p1=$(cat "$R/aaenv.pid")
+aa_env_defer T-CarPlay mid-pass-22 02:00:00:00:00:01 5745; p2=$(cat "$R/aaenv.pid"); sleep 1
+! alivep "$p1" && alivep "$p2" && [ "$p1" != "$p2" ] && ok "aa_env_defer: a newer defer stops the older waiter, the pid file names the new one" || bad "supersede: p1=$p1 p2=$p2"
+: > "$W/uid_known"; aa_env_put T-CarPlay new-pass-33 02:00:00:00:00:01 5745; sleep 1
+! alivep "$p2" && [ ! -e "$R/aaenv.pid" ] && command grep -qx 'psk=new-pass-33' "$R/aa.env" && ok "aa_env_put (direct) stops the pending waiter and removes its pid file" || bad "direct put: waiter=$(alivep "$p2" && echo alive) pid=$(cat "$R/aaenv.pid" 2>/dev/null)"
+: > "$W/ap_up"; sleep 2
+command grep -qx 'psk=new-pass-33' "$R/aa.env" && ok "  ...and the newer passphrase survives once AppProjection is up" || bad "stale waiter overwrote aa.env"
+rm -f "$W/ap_up" "$W/uid_known" "$R/aa.env"
+# ap_down stops a pending waiter and leaves no pid file; `on` does the same
+aa_env_defer T-CarPlay x-pass-44444 02:00:00:00:00:01 5745; p3=$(cat "$R/aaenv.pid")
+( eval "$(extract ap_down)"; systemctl(){ :; }; fw_down(){ :; }; ap_down ); sleep 1
+! alivep "$p3" && [ ! -e "$R/aaenv.pid" ] && ok "ap_down stops a pending aa.env waiter, no pid file left" || bad "ap_down: waiter=$(alivep "$p3" && echo alive) pid=$(cat "$R/aaenv.pid" 2>/dev/null)"
+awk '/^on\)/{p=1} p && /^  ;;$/{exit} p' "$TPL" | command grep -q 'stop_pidfiles .*aaenv; rm -f "\$R/aaenv.pid"' && ok "on stops the aa.env waiter and removes its pid file" || bad "on: no aaenv stop + pid removal"
+# a waiter that never sees AppProjection logs once and removes its own pid file
+AA_ENV_WAIT=2; : > "$LOG"; aa_env_defer T-CarPlay y-pass-55555 02:00:00:00:00:01 5745; sleep 4
+[ "$(command grep -c 'AppProjection not seen in 2 s' "$LOG")" = 1 ] && [ ! -e "$R/aaenv.pid" ] && [ ! -e "$R/aa.env" ] && ok "aa_env_defer: timeout logged once, nothing written, own pid file removed" || bad "timeout: $(cat "$LOG")"
+# the waiter leaves a newer waiter's pid file alone
+AA_ENV_WAIT=1; aa_env_defer T-CarPlay z-pass-66666 02:00:00:00:00:01 5745; echo 99999 > "$R/aaenv.pid"; sleep 3
+[ "$(cat "$R/aaenv.pid" 2>/dev/null)" = 99999 ] && ok "aa_env_defer: a waiter removes the pid file only while it names itself" || bad "waiter removed another pid file"
+rm -f "$R/aaenv.pid"
+command grep -q 'rm -f "\$R/aa.env.tmp"$' "$TPL" && ok "aa_env_put removes a leftover aa.env.tmp before writing" || bad "no aa.env.tmp cleanup before write"
+eval "$(extract aa_env_uid)"
 # the run dir is sticky everywhere it is (re)created
 [ "$(command grep -c 'chmod 1777 "\$R"' "$TPL")" -ge 5 ] && ! command grep -q 'chmod 777 "\$R"' "$TPL" && ok "/run/iap2bt is made 1777 (sticky) in every place, never 777" || bad "run dir modes: $(command grep -n 'chmod [0-9]* "\$R"' "$TPL")"
 # run_dir_sweep: AppProjection-side files of another owner go (AppProjection down, uid known); others stay
@@ -1306,6 +1333,30 @@ for f in aa_ctrl.sock aa.ready cpaac.pk mode state; do : > "$R/$f"; done
 chown 4321 "$R/aa_ctrl.sock" "$R/aa.ready"; echo 4321 > "$OM/iap2/ap_uid"
 run_dir_sweep; [ -e "$R/aa_ctrl.sock" ] && [ -e "$R/aa.ready" ] && [ ! -e "$R/cpaac.pk" ] && [ -e "$R/mode" ] && [ -e "$R/state" ] && ok "run_dir_sweep: a root-owned stale cpaac.pk goes, AppProjection's own files and ours stay" || bad "sweep: $(ls "$R" | tr '\n' ' ')"
 rm -f "$OM/iap2/ap_uid"; : > "$R/cpaac.pk"; run_dir_sweep; [ -e "$R/cpaac.pk" ] && ok "run_dir_sweep: AppProjection uid unknown -> nothing removed" || bad "sweep removed without a known uid"
+# owner not readable (stat fails): nothing removed, in both branches
+echo 4321 > "$OM/iap2/ap_uid"; stat(){ return 1; }; run_dir_sweep; unset -f stat
+[ -e "$R/cpaac.pk" ] && ok "run_dir_sweep: stat failing -> nothing removed (AppProjection down)" || bad "sweep removed with stat failing"
+# AppProjection running: its uid from /proc decides
+mkdir -p "$W/sproc"; printf 'Name:\tAppProjection\nUid:\t4321\t4321\t4321\t4321\n' > "$W/sproc/status"
+eval "$(extract run_dir_sweep | sed -e "s#/proc/\$_sap/status#$W/sproc/status#")"
+pidof(){ [ "$1" = AppProjection ] && echo 4711; }
+stat(){ return 1; }; run_dir_sweep; unset -f stat
+[ -e "$R/cpaac.pk" ] && ok "run_dir_sweep: stat failing -> nothing removed (AppProjection running)" || bad "sweep (running) removed with stat failing"
+rm -f "$OM/iap2/ap_uid"; : > "$LOG"; run_dir_sweep
+[ ! -e "$R/cpaac.pk" ] && [ -e "$R/aa_ctrl.sock" ] && [ -e "$R/aa.ready" ] && command grep -q 'cpaac.pk (owner 0) not owned by AppProjection (uid 4321)' "$LOG" && ok "run_dir_sweep, AppProjection running as 4321: the root-owned cpaac.pk goes, its own files stay" || bad "sweep running: $(ls "$R" | tr '\n' ' ') $(cat "$LOG")"
+printf 'Name:\tAppProjection\n' > "$W/sproc/status"; : > "$R/cpaac.pk"; run_dir_sweep
+[ -e "$R/cpaac.pk" ] && ok "run_dir_sweep: running AppProjection's uid unreadable -> nothing removed" || bad "sweep removed with no uid"
+pidof(){ return 1; }; eval "$(extract run_dir_sweep)"
+# `on`: unbind-then-bind of the phone-list button only when the HMI binds are wanted
+onb=$(awk '/^on\)/{p=1} p && /^  ;;$/{exit} p' "$TPL" | command grep -A1 '^  if ui_off; then L "HMI binds')
+if [ -n "$onb" ]; then
+  ( ui_off(){ return 1; }; ui_off_reason(){ :; }; popup_bind(){ echo popup >> "$W/uib"; }; bt_ui_unbind(){ echo unbind >> "$W/uib"; }; bt_ui_bind(){ echo bind >> "$W/uib"; }
+    rm -f "$W/uib"; eval "$onb" )
+  [ "$(tr '\n' ' ' < "$W/uib")" = "popup unbind bind " ] && ok "on: HMI binds wanted -> popup, then bt_ui_unbind before bt_ui_bind" || bad "on binds: $(tr '\n' ' ' < "$W/uib")"
+  ( ui_off(){ return 0; }; ui_off_reason(){ echo x; }; popup_bind(){ echo popup >> "$W/uib"; }; bt_ui_unbind(){ echo unbind >> "$W/uib"; }; bt_ui_bind(){ echo bind >> "$W/uib"; }
+    rm -f "$W/uib"; eval "$onb" )
+  [ ! -s "$W/uib" ] && ok "on: ui_off -> no unbind, no bind" || bad "on with ui_off: $(cat "$W/uib")"
+else bad "on: HMI bind lines not found"; fi
 wireless_mode(){ echo carplay; }; unset -f pidof chsmack aa_env_uid; no_vht_wanted(){ return 1; }
 # VHT lines in the 5 GHz configs unless no_vht
 command grep -q 'echo "p2p_go_vht=1"' "$TPL" && command grep -q 'if ! no_vht_wanted; then' "$TPL" && ok "conf_5 / ap_up_saved add p2p_go_ht40/p2p_go_vht unless no_vht" || bad "VHT lines missing"

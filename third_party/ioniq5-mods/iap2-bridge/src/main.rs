@@ -650,12 +650,14 @@ impl ProjDial {
     /// Remember `mac`'s protocol. Called from the loop: the file write runs in a blocking task,
     /// after the lock is released; an older snapshot never overwrites a newer one.
     fn record(&self, mac: &str, proto: aa::SppProto) {
-        let snap = match self.cache.lock() {
-            Ok(mut c) => c.record_deferred(mac, proto),
-            Err(_) => None,
+        // the sequence number is taken under the cache lock, so snapshot order = number order
+        let (snap, seq) = match self.cache.lock() {
+            Ok(mut c) => match c.record_deferred(mac, proto) {
+                Some(snap) => (snap, self.cache_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1),
+                None => return,
+            },
+            Err(_) => return,
         };
-        let Some(snap) = snap else { return };
-        let seq = self.cache_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         let written = self.cache_written.clone();
         tokio::task::spawn_blocking(move || {
             let Ok(mut w) = written.lock() else { return };
@@ -683,10 +685,11 @@ impl ProjDial {
         }
     }
 
-    /// The protocol of a car-side dial in the last 8 s (and its phone), if any.
-    fn recent_outbound(&self) -> Option<(aa::SppProto, Option<String>)> {
-        let g = self.last_out.lock().ok()?;
-        g.as_ref().filter(|(_, _, at)| at.elapsed() < Duration::from_secs(8)).map(|(p, m, _)| (*p, m.clone()))
+    /// The protocol of a car-side dial in the last 8 s (and its phone), if any - single use: the
+    /// channel that takes it consumes it, so a later channel is never taken as the same dial.
+    fn take_recent_outbound(&self) -> Option<(aa::SppProto, Option<String>)> {
+        let mut g = self.last_out.lock().ok()?;
+        g.take().filter(|(_, _, at)| at.elapsed() < Duration::from_secs(8)).map(|(p, m, _)| (p, m))
     }
 }
 
@@ -1829,7 +1832,7 @@ async fn run(c: conf::Conf) {
                             let proto = match c.mode {
                                 conf::WirelessMode::CarPlay => Some(aa::SppProto::CarPlay),
                                 conf::WirelessMode::AndroidAuto => Some(aa::SppProto::AndroidAuto),
-                                conf::WirelessMode::Both => pd.recent_outbound().map(|(p, m)| {
+                                conf::WirelessMode::Both => pd.take_recent_outbound().map(|(p, m)| {
                                     if m.is_some() {
                                         active_bt_mac = m;
                                     }
@@ -1928,7 +1931,9 @@ async fn run(c: conf::Conf) {
                             if let Some(old) = aa_sess.take() {
                                 old.close();
                             }
-                            note_phone(active_bt_mac.clone(), aa::SppProto::CarPlay);
+                            // the MAC came with the AA dial and names the Android phone, not this
+                            // one: forget it; Identified notes the iPhone from the live link
+                            active_bt_mac = mac_after_iap2_reclassify(active_bt_mac.take());
                             reclassified = true;
                         } else {
                             a.send_rx(rec.data);
@@ -1939,16 +1944,12 @@ async fn run(c: conf::Conf) {
                 // Both mode: the first bytes of a link of unknown protocol decide it
                 if let Some((pch, _)) = pending_uipc_ch {
                     if rec.layer_specific == pch {
-                        pending_buf.extend_from_slice(&rec.data);
+                        pending_hold(&mut pending_buf, &rec.data);
                         let proto = aa::classify_bytes(&pending_buf);
                         log!("Both mode: first bytes on channel {pch} ({} B) -> {proto:?}", pending_buf.len());
                         let Some(p) = proto else {
                             // neither yet: the link stays pending (the SerialPort lookup or the
-                            // deadline decides); its bytes wait for the session that takes it
-                            if pending_buf.len() > PENDING_BUF_MAX {
-                                let n = pending_buf.len() - PENDING_BUF_MAX;
-                                pending_buf.drain(..n);
-                            }
+                            // deadline decides); its first bytes wait for the session that takes it
                             continue;
                         };
                         pending_uipc_ch = None;
@@ -2759,6 +2760,19 @@ const BT_PREFERRED_SECS: u64 = 30;
 /// Both mode: unclassified bytes kept for a pending channel
 const PENDING_BUF_MAX: usize = 4096;
 
+/// Keep a pending channel's first bytes: append up to PENDING_BUF_MAX, then stop (the start of the
+/// stream is what classifies it and what the session that takes the link needs first).
+fn pending_hold(buf: &mut Vec<u8>, data: &[u8]) {
+    let room = PENDING_BUF_MAX.saturating_sub(buf.len());
+    buf.extend_from_slice(&data[..data.len().min(room)]);
+}
+
+/// The phone MAC to keep after an AA session's first bytes turned out to be iAP2: none. The MAC that
+/// came with the AA dial names the phone that was dialled, not the one on this link.
+fn mac_after_iap2_reclassify(_dialled: Option<String>) -> Option<String> {
+    None
+}
+
 /// Both mode: an AA session started because an AA dial was in flight (`unverified`) gets its first
 /// RX record checked once; iAP2 bytes there mean the phone opened CarPlay meanwhile.
 fn aa_first_record_is_iap2(unverified: bool, mode: conf::WirelessMode, data: &[u8]) -> bool {
@@ -3109,6 +3123,49 @@ mod tests {
         assert!(!aa_first_record_is_iap2(true, AndroidAuto, &iap2));
         // (CarPlay mode never starts an AA session; the check would still say iAP2)
         assert!(aa_first_record_is_iap2(true, CarPlay, &iap2));
+    }
+
+    fn test_pd() -> ProjDial {
+        ProjDial {
+            mode: conf::WirelessMode::Both,
+            cp_uuid: "cp".into(),
+            aa_uuid: "aa".into(),
+            cache: Arc::new(std::sync::Mutex::new(aa::PhoneCache::load(""))),
+            cache_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cache_written: Arc::new(std::sync::Mutex::new(0)),
+            last_out: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    #[test]
+    fn outbound_dial_is_single_use_and_forgotten_on_failure() {
+        let pd = test_pd();
+        let mac = Some("aa:bb:cc:dd:ee:01".to_string());
+        pd.note_outbound(aa::SppProto::AndroidAuto, mac.clone());
+        assert_eq!(pd.take_recent_outbound(), Some((aa::SppProto::AndroidAuto, mac.clone())));
+        assert_eq!(pd.take_recent_outbound(), None, "a second channel is not taken as the same dial");
+        pd.note_outbound(aa::SppProto::AndroidAuto, mac.clone());
+        pd.clear_outbound(aa::SppProto::CarPlay); // another protocol's failure leaves it
+        pd.clear_outbound(aa::SppProto::AndroidAuto);
+        assert_eq!(pd.take_recent_outbound(), None, "a failed dial is never used");
+    }
+
+    #[test]
+    fn iap2_reclassify_drops_the_dialled_phones_mac() {
+        // the AA dial's MAC must not be saved as the iPhone's (Identified resolves it from the link)
+        assert_eq!(mac_after_iap2_reclassify(Some("aa:bb:cc:dd:ee:01".into())), None);
+    }
+
+    #[test]
+    fn pending_hold_keeps_the_start() {
+        let mut b = Vec::new();
+        pending_hold(&mut b, &[1u8; 4000]);
+        pending_hold(&mut b, &[2u8; 200]);
+        pending_hold(&mut b, &[3u8; 50]);
+        assert_eq!(b.len(), PENDING_BUF_MAX);
+        assert_eq!(b[0], 1);
+        assert_eq!(b[3999], 1);
+        assert!(b[4000..].iter().all(|&x| x == 2), "the tail of the second record fills the rest; later ones are dropped");
     }
 
     #[test]

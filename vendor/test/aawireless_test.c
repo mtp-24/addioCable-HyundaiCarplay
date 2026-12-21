@@ -131,8 +131,55 @@ int main(void)
 	setsockopt(s2, SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
 	sl = sizeof after; getsockopt(s2, SOL_SOCKET, SO_RCVBUF, &after, &sl);
 	CHECK(after == before && g_aa_tcp_fd == s2, "setsockopt: the :5288 client keeps autotuning and is tracked");
-	g_aaw_hooks_active = 0;
 	close(c2); close(s2);
+
+	/* M2 (260319): TcpServer::setSocketOption sets SO_RCVBUF 16 KB before bind(). Deferred: the AA
+	 * listener keeps autotuning, any other port gets what it asked for at bind / connect */
+	{
+		int def, got; socklen_t gl;
+		int p = socket(AF_INET, SOCK_STREAM, 0);
+		gl = sizeof def; getsockopt(p, SOL_SOCKET, SO_RCVBUF, &def, &gl);
+		int ask = 16384;
+		CHECK(setsockopt(p, SOL_SOCKET, SO_RCVBUF, &ask, sizeof ask) == 0 && g_rcvbuf_n == 1, "setsockopt before bind: SO_RCVBUF deferred");
+		gl = sizeof got; getsockopt(p, SOL_SOCKET, SO_RCVBUF, &got, &gl);
+		CHECK(got == def, "  ...and not applied yet");
+		close(l5288);
+		int one = 1; setsockopt(p, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+		struct sockaddr_in a5 = { .sin_family = AF_INET, .sin_port = htons(5288), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+		CHECK(bind(p, (struct sockaddr *)&a5, sizeof a5) == 0, "bind :5288 through the interposer");
+		gl = sizeof got; getsockopt(p, SOL_SOCKET, SO_RCVBUF, &got, &gl);
+		CHECK(got == def && g_rcvbuf_n == 0, "the :5288 listener keeps autotuning (no 16 KB lock), slot freed");
+		close(p);
+
+		int q = socket(AF_INET, SOCK_STREAM, 0);
+		setsockopt(q, SOL_SOCKET, SO_RCVBUF, &ask, sizeof ask);
+		struct sockaddr_in a9 = { .sin_family = AF_INET, .sin_port = htons(7099), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+		CHECK(bind(q, (struct sockaddr *)&a9, sizeof a9) == 0, "bind :7099 through the interposer");
+		gl = sizeof got; getsockopt(q, SOL_SOCKET, SO_RCVBUF, &got, &gl);
+		CHECK(got != def && got >= ask, "a non-AA port gets its SO_RCVBUF at bind");
+		close(q);
+
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		setsockopt(c, SOL_SOCKET, SO_RCVBUF, &ask, sizeof ask);
+		struct sockaddr_in a7 = { .sin_family = AF_INET, .sin_port = htons(7000), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+		aaw_before_connect(c);   /* what cpaac.c's connect() interposer calls first */
+		CHECK(connect(c, (struct sockaddr *)&a7, sizeof a7) == 0, "connect after aaw_before_connect");
+		gl = sizeof got; getsockopt(c, SOL_SOCKET, SO_RCVBUF, &got, &gl);
+		CHECK(got != def && got >= ask && g_rcvbuf_n == 0, "an outgoing connection gets its SO_RCVBUF at connect");
+		close(c);
+
+		/* a socket closed before bind: its fd number reused by a new socket picks up nothing */
+		int z = socket(AF_INET, SOCK_STREAM, 0);
+		setsockopt(z, SOL_SOCKET, SO_RCVBUF, &ask, sizeof ask);
+		close(z);
+		int z2 = socket(AF_INET, SOCK_STREAM, 0);
+		gl = sizeof def; getsockopt(z2, SOL_SOCKET, SO_RCVBUF, &def, &gl);
+		CHECK(z2 == z && bind(z2, (struct sockaddr *)&a9, sizeof a9) == 0, "fd number reused for a new socket");
+		gl = sizeof got; getsockopt(z2, SOL_SOCKET, SO_RCVBUF, &got, &gl);
+		CHECK(got == def && g_rcvbuf_n == 0, "  ...which does not get the closed socket's request");
+		close(z2);
+	}
+	g_aaw_hooks_active = 0;
 
 	printf("%s\n", fails ? "SOME TESTS FAILED" : "ALL PASS");
 	return fails != 0;

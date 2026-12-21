@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
 #include <termios.h>
@@ -508,6 +509,8 @@ static void tune_accepted_aa_client(int cfd)
 	errno = saved_errno;
 }
 
+static int rcvbuf_defer(int fd, int val);
+
 __attribute__((visibility("default")))
 int setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen)
 {
@@ -528,7 +531,14 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 			int family = 0;
 			/* only the AA :5288 sockets (listener and the phone's connection): CarPlay's
 			 * and everything else in AppProjection keep the buffers they ask for */
-			if (inet_stream_lport(fd, &family) == AAW_TCP_PORT) {
+			int lport = inet_stream_lport(fd, &family);
+			if (lport == 0 && rcvbuf_defer(fd, req)) {
+				/* not bound yet (liblinux-head-unit's TcpServer::setSocketOption runs before
+				 * bind on 260319): which port it gets decides at bind()/connect() */
+				errno = saved_errno;
+				return 0;
+			}
+			if (lport == AAW_TCP_PORT) {
 				struct sockaddr_storage peer;
 				socklen_t plen = sizeof(peer);
 				int is_client = (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0);
@@ -545,6 +555,112 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 	}
 
 	return fn(fd, level, optname, optval, optlen);
+}
+
+/* ---- deferred SO_RCVBUF of not-yet-bound sockets: applied at bind()/connect() unless the socket
+ * turns out to be the AA :5288 listener. Keyed by fd + socket inode, so a reused fd number never
+ * picks up another socket's request. ---- */
+#define RCVBUF_SLOTS 16
+static struct { int fd; ino_t ino; int val; } g_rcvbuf[RCVBUF_SLOTS];
+static int g_rcvbuf_n;   /* slots in use (fast path: 0 = nothing to look up) */
+static pthread_mutex_t g_rcvbuf_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static ino_t fd_ino(int fd)
+{
+	/* the fstat syscall: glibc 2.25's fstat() lives in libc_nonshared.a, which this -nostdlib
+	 * link does not pull in (x86_64: the kernel's struct stat is glibc's) */
+	struct stat st;
+	return (syscall(SYS_fstat, fd, &st) == 0 && S_ISSOCK(st.st_mode)) ? st.st_ino : 0;
+}
+
+/* remember `val` for unbound `fd`; 0 = no room (the caller applies it now) */
+static int rcvbuf_defer(int fd, int val)
+{
+	ino_t ino = fd_ino(fd);
+	if (!ino) return 0;
+	int ok = 0;
+	pthread_mutex_lock(&g_rcvbuf_mu);
+	int free_i = -1;
+	for (int i = 0; i < RCVBUF_SLOTS; i++) {
+		if (g_rcvbuf[i].ino == ino && g_rcvbuf[i].fd == fd) { g_rcvbuf[i].val = val; ok = 1; break; }
+		if (free_i < 0 && g_rcvbuf[i].ino == 0) free_i = i;
+	}
+	if (!ok && free_i >= 0) {
+		g_rcvbuf[free_i].fd = fd; g_rcvbuf[free_i].ino = ino; g_rcvbuf[free_i].val = val;
+		__atomic_add_fetch(&g_rcvbuf_n, 1, __ATOMIC_ACQ_REL);
+		ok = 1;
+	}
+	/* slots of closed sockets (fd gone or now another socket) are freed on the way */
+	for (int i = 0; i < RCVBUF_SLOTS; i++) {
+		if (g_rcvbuf[i].ino && g_rcvbuf[i].fd != fd && fd_ino(g_rcvbuf[i].fd) != g_rcvbuf[i].ino) {
+			g_rcvbuf[i].ino = 0;
+			__atomic_sub_fetch(&g_rcvbuf_n, 1, __ATOMIC_ACQ_REL);
+		}
+	}
+	pthread_mutex_unlock(&g_rcvbuf_mu);
+	return ok;
+}
+
+/* the deferred request for `fd` (this socket), removed; -1 = none */
+static int rcvbuf_take(int fd)
+{
+	if (__atomic_load_n(&g_rcvbuf_n, __ATOMIC_ACQUIRE) == 0) return -1;
+	ino_t ino = fd_ino(fd);
+	int val = -1;
+	pthread_mutex_lock(&g_rcvbuf_mu);
+	for (int i = 0; i < RCVBUF_SLOTS; i++) {
+		if (g_rcvbuf[i].ino && g_rcvbuf[i].fd == fd) {
+			if (g_rcvbuf[i].ino == ino) val = g_rcvbuf[i].val;
+			g_rcvbuf[i].ino = 0;
+			__atomic_sub_fetch(&g_rcvbuf_n, 1, __ATOMIC_ACQ_REL);
+		}
+	}
+	pthread_mutex_unlock(&g_rcvbuf_mu);
+	return val;
+}
+
+/* after bind()/before connect(): the AA listener keeps autotuning (+ the AA tuning), anything else
+ * gets the SO_RCVBUF it asked for */
+static void rcvbuf_settle(int fd)
+{
+	int val = rcvbuf_take(fd);
+	if (val < 0) return;
+	int saved_errno = errno;
+	SetsockoptFn fn = real_setsockopt_fn();
+	int family = 0;
+	if (fn && inet_stream_lport(fd, &family) == AAW_TCP_PORT) {
+		apply_aa_tcp_tuning(fn, fd, family);
+		cpaac_log_ext("aaw: unlocked 6MB tcp_rmem autotuning + WMM AC_VI QoS on the :5288 listener fd=%d (skipped %d B SO_RCVBUF lock)",
+			      fd, val);
+	} else if (fn) {
+		(void)fn(fd, SOL_SOCKET, SO_RCVBUF, &val, sizeof(val));
+	}
+	errno = saved_errno;
+}
+
+__attribute__((visibility("default")))
+int bind(int fd, const struct sockaddr *addr, socklen_t len)
+{
+	typedef int (*BindFn)(int, const struct sockaddr *, socklen_t);
+	static BindFn real = NULL;
+	BindFn fn = __atomic_load_n(&real, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (BindFn)dlsym(RTLD_NEXT, "bind");
+		if (fn) __atomic_store_n(&real, fn, __ATOMIC_RELEASE);
+	}
+	if (!fn) {
+		errno = ENOSYS;
+		return -1;
+	}
+	int r = fn(fd, addr, len);
+	rcvbuf_settle(fd);   /* a failed bind leaves it unbound: the request is applied as asked */
+	return r;
+}
+
+/* called first thing by cpaac.c's connect() interposer (the one connect() export of libcpaac) */
+void aaw_before_connect(int fd)
+{
+	rcvbuf_settle(fd);   /* an outgoing connection is never the :5288 listener */
 }
 
 __attribute__((visibility("default")))
@@ -822,8 +938,10 @@ static void *aaw_thread(void *arg)
 				if (strstr(cmd, "DISCONNECT") != NULL) {
 					(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, &pty_s, pty_path, sizeof(pty_path),
 								&was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
+					(void)!write(cfd, "OK\n", 3);
+				} else {
+					(void)!write(cfd, "NOOP\n", 5);   /* nothing done: not an acknowledgement */
 				}
-				(void)!write(cfd, "OK\n", 3);
 				close(cfd);
 			}
 			continue;
