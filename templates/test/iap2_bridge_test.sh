@@ -1258,7 +1258,7 @@ if [ -f "$PAY" ]; then
 else echo "SKIP  payload menu-off (not found at $PAY)"; fi
 
 # ---------------------------------------------------------------- wireless mode / aa.env / VHT (upstream 870e415, merged)
-need usb_mounts wireless_mode no_vht_wanted aa_env_uid aa_env_put aa_env_defer stop_pidfiles pidfile_pat run_dir_sweep
+need usb_mounts wireless_mode no_vht_wanted aa_env_uid run_put aaenv_tmp_sweep aa_env_clear aa_env_put aa_env_defer stop_pidfiles pidfile_pat run_dir_sweep
 OM=$W/wmom; rm -rf "$OM"; mkdir -p "$OM/iap2"; R=$W/wmrun; rm -rf "$R"; mkdir -p "$R"
 usb_mounts(){ [ -n "${WM_STICK:-}" ] && echo "$WM_STICK"; }
 WM_STICK=""; [ "$(wireless_mode)" = carplay ] && ok "wireless_mode: nothing configured -> carplay (the Sportage behaviour stays)" || bad "default mode $(wireless_mode)"
@@ -1329,7 +1329,63 @@ ln -sf "$W/victim" "$R/aa.env.tmp"; ln -sf "$W/victim" "$R/aa.env"; ln -sfn "$W/
 aa_env_put T-CarPlay plant-pass-77 02:00:00:00:00:01 5745; rc=$?
 [ "$rc" = 0 ] && [ "$(cat "$W/victim")" = keep ] && [ -d "$W/victimdir" ] && [ ! -L "$R/aa.env" ] && [ -f "$R/aa.env" ] && [ "$(stat -c %a "$R/aa.env")" = 600 ] && command grep -qx 'psk=plant-pass-77' "$R/aa.env" \
   && ok "aa_env_put: planted symlinks (aa.env.tmp, aa.env, .aaenv.*) are never written through; aa.env ends a 600 regular file" || bad "plant: rc=$rc victim=$(cat "$W/victim") $(ls -la "$R" | tr '\n' ' ')"
-[ ! -e "$R/aa.env.tmp" ] && [ ! -L "$R/aa.env.tmp" ] && [ -z "$(ls -d "$R"/.aaenv.* 2>/dev/null)" ] && ok "aa_env_put: no temporary files or directories left in the run dir" || bad "leftovers: $(ls -a "$R" | tr '\n' ' ')"
+[ ! -e "$R/aa.env.tmp" ] && [ ! -L "$R/aa.env.tmp" ] && [ -L "$R/.aaenv.AAAAAA" ] && [ -d "$W/victimdir" ] && [ "$(ls -d "$R"/.aaenv.* 2>/dev/null)" = "$R/.aaenv.AAAAAA" ] \
+  && ok "aa_env_put: no temporaries of its own left; a planted .aaenv.* link is left alone (not followed)" || bad "leftovers: $(ls -a "$R" | tr '\n' ' ')"
+rm -f "$R/.aaenv.AAAAAA"
+# round 4: a directory (or a link to one) planted at aa.env is replaced, its target untouched
+mkdir -p "$W/victimdir2"; echo keep > "$W/victimdir2/f"; rm -f "$R/aa.env"; mkdir -p "$R/aa.env/sub"
+aa_env_put T-CarPlay dir-pass-01 02:00:00:00:00:01 5745; rc=$?
+[ "$rc" = 0 ] && [ -f "$R/aa.env" ] && [ ! -L "$R/aa.env" ] && [ "$(stat -c %a/%u "$R/aa.env")" = 600/0 ] && command grep -qx 'psk=dir-pass-01' "$R/aa.env" \
+  && ok "aa_env_put: a directory planted at aa.env -> aa.env a 600 regular file" || bad "aa.env dir plant: rc=$rc $(ls -la "$R" | tr '\n' ' ')"
+rm -f "$R/aa.env"; ln -sfn "$W/victimdir2" "$R/aa.env"
+aa_env_put T-CarPlay dir-pass-02 02:00:00:00:00:01 5745; rc=$?
+[ "$rc" = 0 ] && [ -f "$R/aa.env" ] && [ ! -L "$R/aa.env" ] && [ "$(stat -c %a "$R/aa.env")" = 600 ] && command grep -qx 'psk=dir-pass-02' "$R/aa.env" \
+  && [ "$(ls -A "$W/victimdir2")" = f ] && [ "$(cat "$W/victimdir2/f")" = keep ] \
+  && ok "aa_env_put: a link to a directory planted at aa.env -> a 600 regular file, the directory untouched" || bad "aa.env dirlink plant: rc=$rc $(ls -la "$R" "$W/victimdir2" | tr '\n' ' ')"
+# leftover sweep: only root-owned real .aaenv.* directories go; another user's stay
+mkdir -p "$R/.aaenv.root01" "$R/.aaenv.frgn01"; chown 4321 "$R/.aaenv.frgn01"
+aa_env_put T-CarPlay sweep-pass-03 02:00:00:00:00:01 5745
+[ ! -e "$R/.aaenv.root01" ] && [ -d "$R/.aaenv.frgn01" ] && ok "aa_env_put: a root .aaenv.* leftover is removed, a foreign-owned one is left alone" || bad "sweep: $(ls -a "$R" | tr '\n' ' ')"
+rm -rf "$R/.aaenv.frgn01"
+# carplay mode: write_aa_env / prestage_aa_env_saved clean up the same way (aa.env, its temporaries)
+need write_aa_env prestage_aa_env_saved
+for fn in write_aa_env prestage_aa_env_saved; do
+  rm -rf "$R/aa.env"; mkdir -p "$R/aa.env" "$R/.aaenv.root02" "$R/.aaenv.frgn02"; chown 4321 "$R/.aaenv.frgn02"; : > "$R/aa.env.tmp"
+  ( wireless_mode(){ echo carplay; }; $fn ); rc=$?
+  [ "$rc" = 0 ] && [ ! -e "$R/aa.env" ] && [ ! -e "$R/aa.env.tmp" ] && [ ! -e "$R/.aaenv.root02" ] && [ -d "$R/.aaenv.frgn02" ] \
+    && ok "$fn in carplay mode: aa.env (even a directory), aa.env.tmp and root .aaenv.* leftovers removed, foreign kept" || bad "$fn carplay: rc=$rc $(ls -a "$R" | tr '\n' ' ')"
+  rm -rf "$R/.aaenv.frgn02"
+done
+# a failed write is logged (call sites and the waiter); deferral is not a failure
+CONF=$W/wm.conf; BOOTAP=$W/wm.bootap; printf 'ssid=T-CarPlay\npassphrase=fail-pass-04\nchannel=149\n' > "$CONF"; : > "$BOOTAP"; echo 02:00:00:00:00:01 > "$OM/iap2/wlan0.mac"
+: > "$LOG"; ( aa_env_put(){ return 1; }; prestage_aa_env_saved )
+[ "$(command grep -c 'AA env: write failed' "$LOG")" = 1 ] && ok "prestage_aa_env_saved: a failed aa.env write is logged" || bad "prestage fail: $(cat "$LOG")"
+: > "$LOG"; ( aa_env_put(){ return 2; }; prestage_aa_env_saved ); ! command grep -q 'write failed' "$LOG" && ok "prestage_aa_env_saved: a deferred write is not logged as a failure" || bad "deferred logged as failure"
+: > "$LOG"; ( aa_env_put(){ return 1; }; ap_freq(){ echo 5745; }; ap_chan(){ :; }; AP_SSID=T-CarPlay; AP_PSK=fail-pass-05; write_aa_env )
+[ "$(command grep -c 'AA env: write failed' "$LOG")" = 1 ] && ok "write_aa_env: a failed aa.env write is logged" || bad "write_aa_env fail: $(cat "$LOG")"
+: > "$LOG"; AA_ENV_WAIT=6; : > "$W/ap_up"; : > "$W/uid_known"
+( aa_env_put(){ return 1; }; aa_env_defer T-CarPlay fail-pass-06 02:00:00:00:00:01 5745 ); sleep 4
+command grep -q 'AA env: write failed' "$LOG" && ! command grep -q 'staged after' "$LOG" && ok "aa_env_defer: the waiter logs a failed write" || bad "waiter fail: $(cat "$LOG")"
+! command grep -q 'fail-pass-0' "$LOG" && ok "  ...and no passphrase in those logs" || bad "passphrase logged"
+rm -f "$W/ap_up" "$W/uid_known" "$R/aa.env" "$R/aaenv.pid"
+# aaenv.pid and mode: written root-owned via rename, never through a planted file or link
+echo keep > "$W/victim"; ln -sf "$W/victim" "$R/aaenv.pid"
+echo 4242 | run_put "$R/aaenv.pid" 644 0; rc=$?
+[ "$rc" = 0 ] && [ -f "$R/aaenv.pid" ] && [ ! -L "$R/aaenv.pid" ] && [ "$(cat "$R/aaenv.pid")" = 4242 ] && [ "$(stat -c %u "$R/aaenv.pid")" = 0 ] && [ "$(cat "$W/victim")" = keep ] \
+  && ok "run_put: a symlink planted at aaenv.pid is replaced, its target untouched" || bad "pid symlink plant: rc=$rc victim=$(cat "$W/victim")"
+rm -f "$R/aaenv.pid"; mkdir -p "$R/aaenv.pid/sub"; AA_ENV_WAIT=30
+aa_env_defer T-CarPlay pid-pass-07 02:00:00:00:00:01 5745; p7=$(cat "$R/aaenv.pid" 2>/dev/null)
+[ -f "$R/aaenv.pid" ] && [ "$(stat -c %u "$R/aaenv.pid")" = 0 ] && alivep "$p7" && ok "aa_env_defer: a directory planted at aaenv.pid -> a root-owned pid file naming the waiter" || bad "pid dir plant: $(ls -la "$R" | tr '\n' ' ')"
+stop_pidfiles aaenv; rm -f "$R/aaenv.pid"; sleep 1; ! alivep "$p7" || bad "pid-pass waiter still alive"
+need stage_mode
+echo foreign > "$R/mode"; chown 4321 "$R/mode"
+( wireless_mode(){ echo both; }; stage_mode )
+[ -f "$R/mode" ] && [ ! -L "$R/mode" ] && [ "$(stat -c %a/%u "$R/mode")" = 644/0 ] && [ "$(cat "$R/mode")" = both ] && ok "stage_mode: a foreign-owned mode file is replaced by a root-owned 644 one" || bad "mode foreign: $(stat -c %a/%u "$R/mode") $(cat "$R/mode")"
+rm -f "$R/mode"; ln -sf "$W/victim" "$R/mode"
+( wireless_mode(){ echo aa; }; stage_mode )
+[ -f "$R/mode" ] && [ ! -L "$R/mode" ] && [ "$(stat -c %a/%u "$R/mode")" = 644/0 ] && [ "$(cat "$R/mode")" = aa ] && [ "$(cat "$W/victim")" = keep ] && [ -z "$(ls -d "$R"/.aaenv.* 2>/dev/null)" ] \
+  && ok "stage_mode: a symlink planted at mode is replaced, its target untouched, no temporaries left" || bad "mode symlink: victim=$(cat "$W/victim") $(ls -la "$R" | tr '\n' ' ')"
+rm -f "$R/mode"; : > "$W/uid_known"
 rm -f "$R/aa.env"; echo foreign > "$R/aa.env.tmp"; chown 4321 "$R/aa.env.tmp"
 aa_env_put T-CarPlay plant-pass-88 02:00:00:00:00:01 5745; [ "$(stat -c %u "$R/aa.env")" = 0 ] && command grep -qx 'psk=plant-pass-88' "$R/aa.env" && ok "aa_env_put: a foreign aa.env.tmp is not reused" || bad "foreign tmp: $(stat -c %u "$R/aa.env")"
 rm -f "$W/uid_known" "$R/aa.env"
