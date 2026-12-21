@@ -859,19 +859,14 @@ run_put(){
   rm -rf "$_rpd"; return 1
 }
 # leftovers of interrupted writes: the old aa.env.tmp and .aaenv.* directories (earlier layouts,
-# nothing creates them any more), and run_put directories older than 60 s (a younger one may be a
-# write in flight). Only real directories owned by root; another user's entries are left alone.
+# nothing creates them any more). Only real directories owned by root; another user's entries are
+# left alone. run_put's own .rput.* directories are never swept: run_put removes its directory on
+# every return, so one is only left by a writer killed mid-write, /run is emptied at every boot, and
+# any age test (the clock can jump forward at boot) could remove another writer's write in flight.
 aaenv_tmp_sweep(){
   rm -f "$R/aa.env.tmp" 2>/dev/null
-  _now=$(date +%s 2>/dev/null)
-  for _td in "$R"/.aaenv.* "$R"/.rput.*; do
+  for _td in "$R"/.aaenv.*; do
     [ -d "$_td" ] && [ ! -L "$_td" ] && [ "$(stat -c %u "$_td" 2>/dev/null)" = 0 ] || continue
-    case "$_td" in
-      "$R"/.rput.*)
-        _tm=$(stat -c %Y "$_td" 2>/dev/null)
-        case "$_now$_tm" in ''|*[!0-9]*) continue ;; esac
-        [ $((_now - _tm)) -gt 60 ] || continue ;;
-    esac
     rm -rf "$_td"
   done
 }

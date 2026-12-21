@@ -1401,11 +1401,11 @@ sleep 1; [ -n "$(ls -d "$R"/.rput.* 2>/dev/null)" ] || bad "race: no run_put dir
 aaenv_tmp_sweep; ( wireless_mode(){ echo carplay; }; aa_env_clear )
 wait "$rp"; rc=$?
 [ "$rc" = 0 ] && [ "$(cat "$R/mode")" = carplay ] && [ -z "$(ls -d "$R"/.rput.* 2>/dev/null)" ] && ok "run_put: a sweep (aaenv_tmp_sweep / aa_env_clear) during an in-flight write leaves it alone; mode ends carplay" || bad "race: rc=$rc mode=$(cat "$R/mode" 2>/dev/null)"
-# stale run_put directories (> 60 s) are swept, fresh ones kept; only root-owned real ones
-mkdir -p "$R/.rput.old001" "$R/.rput.new001" "$R/.rput.frgn01"; chown 4321 "$R/.rput.frgn01"
-old=$(date -d "@$(( $(date +%s) - 120 ))" '+%Y-%m-%d %H:%M:%S'); touch -d "$old" "$R/.rput.old001" "$R/.rput.frgn01"
-( wireless_mode(){ echo aa; }; stage_mode )
-[ ! -e "$R/.rput.old001" ] && [ -d "$R/.rput.new001" ] && [ -d "$R/.rput.frgn01" ] && [ "$(cat "$R/mode")" = aa ] && ok "stage_mode: a stale root .rput.* is swept, a fresh one and a foreign one are kept" || bad "rput sweep: $(ls -a "$R" | tr '\n' ' ')"
+# run_put directories are never swept, whatever their age (a clock jump must not remove a write in flight)
+mkdir -p "$R/.rput.old001" "$R/.rput.new001"
+old=$(date -d "@$(( $(date +%s) - 999999 ))" '+%Y-%m-%d %H:%M:%S'); touch -d "$old" "$R/.rput.old001"
+( wireless_mode(){ echo aa; }; stage_mode ); aa_env_clear
+[ -d "$R/.rput.old001" ] && [ -d "$R/.rput.new001" ] && [ "$(cat "$R/mode")" = aa ] && ok "stage_mode / aa_env_clear: run_put directories are left alone, even very old ones" || bad "rput sweep: $(ls -a "$R" | tr '\n' ' ')"
 rm -rf "$R"/.rput.*
 # a failed mode write leaves no mode file (readers fall back to carplay), logged
 : > "$LOG"; ( run_put(){ cat > /dev/null; return 1; }; wireless_mode(){ echo both; }; stage_mode )
