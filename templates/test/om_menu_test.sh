@@ -52,7 +52,7 @@ TOK=0123456789abcdef0123456789abcdef; echo "$TOK" > "$M/token"; chmod 600 "$M/to
 [ "$(code "GET /status?t=$TOK&t= HTTP/1.1")" = 403 ] && ok "a second empty t= overrides (no first-match bypass)" || bad "t= override"
 [ "$(code "GET /status?t=${TOK}x HTTP/1.1")" = 403 ] && ok "token with a suffix: 403" || bad "token suffix accepted"
 [ "$(code "GET /status?t=* HTTP/1.1")" = 403 ] && ok "t=* (a glob) is not a wildcard" || bad "glob token accepted"
-for pth in /state /carplay /notice /ssh /canlog /popup /files /exportlog /deletelog /clearlogs /usbpath /runfile /starkey /nonexistent; do
+for pth in /state /carplay /notice /mode /phoneui /ssh /canlog /popup /files /exportlog /deletelog /clearlogs /usbpath /runfile /starkey /nonexistent; do
   c=$(code "GET $pth?op=status HTTP/1.1"); [ "$c" = 403 ] || bad "$pth without token: $c"
 done; ok "every endpoint (and an unknown one) refuses a request without the token"
 grep -q 'rejected' "$M/log/om_svc.log" && ok "rejections are logged" || bad "no rejection log line"
@@ -140,6 +140,74 @@ code "GET /carplay?t=$TOK&op=autostart0 HTTP/1.1" >/dev/null; [ ! -f "$OM/iap2/a
 code "GET /notice?t=$TOK&on=1 HTTP/1.1" >/dev/null; [ -f "$OM/iap2/notice_confirm" ] && ok "/notice on=1 sets notice_confirm" || bad "notice on"
 code "GET /notice?t=$TOK&on=0 HTTP/1.1" >/dev/null; [ ! -f "$OM/iap2/notice_confirm" ] && ok "/notice on=0 clears it" || bad "notice off"
 [ "$(code "GET /notice?t=$TOK&on=yes HTTP/1.1")" = 400 ] && ok "/notice on=yes: 400" || bad "notice validation"
+# /mode: the wireless mode for the next boot ($OM/iap2/mode.conf, what payload.sh's markers and the bridge's wireless_mode() use)
+sv(){ body "GET /state?t=$TOK HTTP/1.1" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
+for bad_m in "" AA CarPlay "aa%20" "both;reboot" "carplay&m=x" "../x" "%61a"; do
+  c=$(code "GET /mode?t=$TOK&m=$bad_m HTTP/1.1"); [ "$c" = 400 ] || bad "/mode m='$bad_m': $c"
+done
+[ "$(code "GET /mode?t=$TOK HTTP/1.1")" = 400 ] && [ ! -e "$OM/iap2/mode.conf" ] && ok "/mode: anything but m=carplay|aa|both (case, spaces, ;, a 2nd m=, %-escapes, missing) is 400, nothing written" || bad "/mode whitelist"
+[ "$(code "GET /mode?t=0123456789abcdef0123456789abcdee&m=aa HTTP/1.1")" = 403 ] && [ ! -e "$OM/iap2/mode.conf" ] && ok "/mode with a wrong token: 403, nothing written" || bad "/mode token"
+rm -f "$W/popup.calls"; b=$(body "GET /mode?t=$TOK&m=aa HTTP/1.1"); waitfor "$W/popup.calls" 30
+EM=$(printf '\342\200\224')
+[ "$(cat "$OM/iap2/mode.conf")" = mode=aa ] && [ "$(stat -c %a/%u "$OM/iap2/mode.conf")" = 644/0 ] && [ -z "$(ls -A "$OM/iap2" | grep '^\.mode')" ] \
+  && ok "/mode m=aa: mode.conf = 'mode=aa', root 644, no temporary left" || bad "/mode aa: $(cat "$OM/iap2/mode.conf" 2>/dev/null) $(stat -c %a/%u "$OM/iap2/mode.conf" 2>/dev/null) $(ls -A "$OM/iap2")"
+[ "$b" = "Wireless mode: Android Auto $EM applies at the next boot" ] && grep -qx "Owner menu|Wireless mode: Android Auto $EM applies at the next boot|6000" "$W/popup.calls" \
+  && ok "/mode: the reply and the pop-up say 'Wireless mode: Android Auto - applies at the next boot'" || bad "/mode popup: $b / $(cat "$W/popup.calls" 2>/dev/null)"
+[ "$(sv mode)" = aa ] && [ "$(sv modestick)" = none ] && ok "/state: mode=aa modestick=none" || bad "/state mode: $(sv mode) $(sv modestick)"
+i1=$(stat -c %i "$OM/iap2/mode.conf"); echo keep > "$W/mvictim"
+code "GET /mode?t=$TOK&m=both HTTP/1.1" >/dev/null; i2=$(stat -c %i "$OM/iap2/mode.conf")
+[ "$(cat "$OM/iap2/mode.conf")" = mode=both ] && [ "$i1" != "$i2" ] && ok "/mode m=both: replaced by a rename (a new inode), never rewritten in place" || bad "/mode both: $(cat "$OM/iap2/mode.conf") inode $i1/$i2"
+rm -f "$OM/iap2/mode.conf"; ln -s "$W/mvictim" "$OM/iap2/mode.conf"
+code "GET /mode?t=$TOK&m=carplay HTTP/1.1" >/dev/null
+[ ! -L "$OM/iap2/mode.conf" ] && [ "$(cat "$OM/iap2/mode.conf")" = mode=carplay ] && [ "$(cat "$W/mvictim")" = keep ] && [ "$(sv mode)" = carplay ] \
+  && ok "/mode m=carplay: writes mode=carplay (the file stays), a symlink there is replaced, not written through" || bad "/mode carplay: $(ls -l "$OM/iap2/mode.conf") victim=$(cat "$W/mvictim")"
+# what the bridge's wireless_mode() resolves from the same mode.conf (no stick): /state reports the same
+TPLF=$SRC/../../../../templates/iap2_bridge.sh.in
+if [ -f "$TPLF" ]; then
+  wmf=$(awk '/^wireless_mode\(\)\{/{p=1} p{print} p && /^\}/{exit}' "$TPLF")
+  same=1
+  for v in aa AA android-auto android_auto androidauto both BOTH all ALL carplay CP cp bogus "" " aa " "aa\r"; do
+    printf 'mode=%b\n' "$v" > "$OM/iap2/mode.conf"
+    want=$( eval "$wmf"; usb_mounts(){ :; }; wireless_mode ); got=$(sv mode)
+    [ "$want" = "$got" ] || { same=0; bad "mode '$v': bridge $want, menu $got"; }
+  done
+  [ "$same" = 1 ] && ok "/state mode= matches the bridge's wireless_mode() for 15 spellings (aliases, case, blanks, CR, unknown, empty)"
+else echo "SKIP  bridge template not found at $TPLF"; fi
+echo mode=aa > "$OM/iap2/mode.conf"
+# a stick's iap2_mode.conf overrides: reported, and the reply says so
+export OM_PROC_MOUNTS=$W/mounts   # /media/usbT as the stick (from the /runfile tests)
+printf 'mode=both\r\n' > /media/usbT/iap2_mode.conf
+[ "$(sv mode)" = aa ] && [ "$(sv modestick)" = both ] && ok "/state: a stick iap2_mode.conf is reported as modestick=both (saved mode=aa kept)" || bad "/state stick: $(sv mode)/$(sv modestick)"
+b=$(body "GET /mode?t=$TOK&m=carplay HTTP/1.1")
+case "$b" in "Wireless mode: CarPlay $EM applies at the next boot - but the USB stick's iap2_mode.conf (CarPlay + Android Auto) overrides it while it is plugged in") ok "/mode with a stick override: saved, and the reply says the stick overrides it" ;; *) bad "/mode stick reply: $b" ;; esac
+[ "$(cat "$OM/iap2/mode.conf")" = mode=carplay ] && [ "$(cat /media/usbT/iap2_mode.conf | tr -d '\r')" = mode=both ] && ok "  ...mode.conf written, the stick file left alone" || bad "stick override write"
+printf 'mode=\n' > /media/usbT/iap2_mode.conf; [ "$(sv modestick)" = none ] && ok "/state: a stick iap2_mode.conf without a value does not override (as wireless_mode())" || bad "empty stick mode: $(sv modestick)"
+rm -f /media/usbT/iap2_mode.conf
+mv "$OM/iap2" "$OM/iap2.away"; b=$(body "GET /mode?t=$TOK&m=aa HTTP/1.1"); mv "$OM/iap2.away" "$OM/iap2"
+case "$b" in *"not installed"*) [ "$(cat "$OM/iap2/mode.conf")" = mode=carplay ] && ok "/mode without addioCable installed: says so, nothing written" || bad "not installed wrote" ;; *) bad "/mode not installed: $b" ;; esac
+grep -q 'wireless mode: aa (next boot)' "$M/log/om_svc.log" && ok "/mode is logged" || bad "/mode log"
+rm -f "$OM/iap2/mode.conf"
+# /phoneui: the phone-screen edits (popup_bind + bt_ui_bind), off while $OM/iap2/noui exists
+for bad_v in "" 2 yes "1;x"; do c=$(code "GET /phoneui?t=$TOK&on=$bad_v HTTP/1.1"); [ "$c" = 400 ] || bad "/phoneui on='$bad_v': $c"; done
+[ ! -e "$OM/iap2/noui" ] && ok "/phoneui: on= other than 0/1 is 400, nothing changed" || bad "/phoneui validation"
+[ "$(sv phoneui)" = on ] && [ "$(sv phoneuiforced)" = none ] && ok "/state: phoneui=on phoneuiforced=none by default" || bad "phoneui default"
+b=$(body "GET /phoneui?t=$TOK&on=0 HTTP/1.1")
+[ -f "$OM/iap2/noui" ] && [ "$(sv phoneui)" = off ] && [ "$b" = "phone-screen edits: off (takes effect at the next boot)" ] && ok "/phoneui on=0: creates \$OM/iap2/noui (the file ui_off_reason checks), state off" || bad "/phoneui off: $b"
+b=$(body "GET /phoneui?t=$TOK&on=1 HTTP/1.1")
+[ ! -e "$OM/iap2/noui" ] && [ "$(sv phoneui)" = on ] && [ "$b" = "phone-screen edits: on (takes effect at the next boot)" ] && ok "/phoneui on=1: removes it, state on" || bad "/phoneui on: $b"
+: > /media/usbT/iap2_noui
+[ "$(sv phoneuiforced)" = stick ] && ok "/state: iap2_noui on a stick -> phoneuiforced=stick" || bad "phoneui stick state"
+b=$(body "GET /phoneui?t=$TOK&on=1 HTTP/1.1")
+case "$b" in *"iap2_noui on the USB stick keeps them off"*) [ -f /media/usbT/iap2_noui ] && ok "/phoneui with a stick iap2_noui: the reply says it is forced off; the stick file is left alone" || bad "stick noui removed" ;; *) bad "/phoneui stick reply: $b" ;; esac
+rm -f /media/usbT/iap2_noui "$OM/iap2/noui"
+unset OM_PROC_MOUNTS
+if [ -f "$TPLF" ]; then
+  uor=$(awk '/^ui_off_reason\(\)\{/{p=1} p{print} p && /^\}/{exit}' "$TPLF")
+  code "GET /phoneui?t=$TOK&on=0 HTTP/1.1" >/dev/null; r0=$( eval "$uor"; usb_mounts(){ :; }; ui_off_reason )
+  code "GET /phoneui?t=$TOK&on=1 HTTP/1.1" >/dev/null; r1=$( eval "$uor"; usb_mounts(){ :; }; ui_off_reason; echo "rc=$?" )
+  [ "$r0" = "$OM/iap2/noui" ] && [ "$r1" = rc=1 ] && ok "the bridge's ui_off_reason() sees /phoneui's flag: off -> noui, on -> nothing (popup_bind + bt_ui_bind run)" || bad "ui_off_reason: '$r0' '$r1'"
+fi
+rm -f "$OM/iap2/noui"
 # CarPlay Start/Stop, one at a time (L9): a double tap gets "busy", the lock goes when the run ends
 printf '#!/bin/sh\necho "$1 start" >> %s\n[ -d %s/carplay.busy ] && echo "$1 locked" >> %s\nsleep 2\necho "$1 end" >> %s\n' "$W/cp.calls" "$R" "$W/cp.calls" "$W/cp.calls" > "$W/bridge.sh"
 rm -f "$W/cp.calls"; b1=$(body "GET /carplay?t=$TOK&op=on HTTP/1.1"); b2=$(body "GET /carplay?t=$TOK&op=off HTTP/1.1")
@@ -165,7 +233,7 @@ mkdir -p "$R/carplay.busy"; sh "$P/om_carplay.sh" busy && ok "om_carplay busy: a
 touch -d "2020-01-01 00:00:00" "$R/carplay.busy"; sh "$P/om_carplay.sh" busy && bad "old pid-less lock busy" || ok "om_carplay busy: a pid-less lock older than 10 s is stale"
 rm -rf "$R/carplay.busy"
 unset OM_BRIDGE
-st=$(body "GET /state?t=$TOK HTTP/1.1"); case "$st" in "carplay=off autostart=off notice=off ssh=off canlog=off star=off short=off long=off starwatch=off sshnet="*) ok "/state: one line of key=value ($st)" ;; *) bad "/state: $st" ;; esac
+st=$(body "GET /state?t=$TOK HTTP/1.1"); case "$st" in "carplay=off autostart=off notice=off mode=carplay modestick=none phoneui=on phoneuiforced=none ssh=off canlog=off star=off short=off long=off starwatch=off sshnet="*) ok "/state: one line of key=value ($st)" ;; *) bad "/state: $st" ;; esac
 
 # /starkey
 [ "$(code "GET /starkey?t=$TOK&set=;reboot HTTP/1.1")" = 400 ] && ok "/starkey set=<other>: 400" || bad "starkey set validation"

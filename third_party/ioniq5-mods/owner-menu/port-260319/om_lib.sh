@@ -106,3 +106,45 @@ conf_get(){
   _cv=$(tr -d '\r' 2>/dev/null < "$1" | sed -n "s/^[[:space:]]*$2=//p" | tail -n 1 | sed 's/[[:space:]]*$//')
   if [ -n "$_cv" ] && valid "$4" "$_cv"; then echo "$_cv"; else echo "$3"; fi
 }
+
+# ---- wireless mode and phone-screen edits: the same files iap2_bridge.sh reads (wireless_mode,
+# ui_off_reason). Saved settings live in $OM/iap2 (root-only); a stick file overrides them.
+# mode_norm <value>: carplay | aa | both, the way iap2_bridge.sh's wireless_mode() reads it
+mode_norm(){
+  case "$1" in
+    aa|AA|android-auto|android_auto|androidauto) echo aa ;;
+    both|BOTH|all|ALL) echo both ;;
+    *) echo carplay ;;
+  esac
+}
+# mode_raw <file>: the first mode= value (CR / blanks stripped), empty when none
+mode_raw(){ sed -n 's/^[[:space:]]*mode=//p' "$1" 2>/dev/null | tr -d '\r[:space:]' | head -n 1; }
+# mode_saved: what $OM/iap2/mode.conf selects (no file / no value: carplay)
+mode_saved(){ mode_norm "$(mode_raw "$OM/iap2/mode.conf")"; }
+# mode_stick: the mode a USB stick's iap2_mode.conf forces (first stick with a value), else nothing
+mode_stick(){
+  for _ms in $(usb_mounts); do
+    [ -f "$_ms/iap2_mode.conf" ] || continue
+    _mv=$(mode_raw "$_ms/iap2_mode.conf"); [ -n "$_mv" ] && { mode_norm "$_mv"; return 0; }
+  done
+  return 1
+}
+mode_name(){ case "$1" in aa) echo "Android Auto" ;; both) echo "CarPlay + Android Auto" ;; *) echo "CarPlay" ;; esac; }
+# mode_put <carplay|aa|both>: $OM/iap2/mode.conf = "mode=<m>", root 644, written to a temporary file
+# in the same directory (fsync'd), then renamed over it
+mode_put(){
+  case "$1" in carplay|aa|both) ;; *) return 1 ;; esac
+  _mt=$(mktemp "$OM/iap2/.mode.conf.XXXXXX" 2>/dev/null) || return 1
+  if printf 'mode=%s\n' "$1" | dd of="$_mt" conv=fsync 2>/dev/null; then
+    chown 0:0 "$_mt" 2>/dev/null
+    chmod 644 "$_mt" && mv -f "$_mt" "$OM/iap2/mode.conf" && return 0
+  fi
+  rm -f "$_mt"; return 1
+}
+# phone-screen edits (iap2_bridge.sh popup_bind + bt_ui_bind): off while $OM/iap2/noui exists (saved),
+# or while a stick carries iap2_noui (forced; the menu leaves that file alone)
+phoneui_saved(){ [ -f "$OM/iap2/noui" ] && echo off || echo on; }
+phoneui_forced(){
+  for _ms in $(usb_mounts); do [ -f "$_ms/iap2_noui" ] && { echo stick; return 0; }; done
+  echo none
+}

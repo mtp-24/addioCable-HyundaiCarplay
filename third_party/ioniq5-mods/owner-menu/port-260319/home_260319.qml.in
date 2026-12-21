@@ -231,6 +231,10 @@
     property bool cpRunning: false
     property bool cpBootOn: false
     property bool noticeOn: false
+    property string wmode: "carplay"
+    property string wmodeStick: ""
+    property bool phoneUiOn: true
+    property bool phoneUiForced: false
     property bool sshOn: false
     property string sshNet: ""
     property bool canlogOn: false
@@ -250,6 +254,10 @@
             root.cpRunning = st["carplay"] === "on"
             root.cpBootOn = st["autostart"] === "on"
             root.noticeOn = st["notice"] === "on"
+            if (st["mode"] === "carplay" || st["mode"] === "aa" || st["mode"] === "both") root.wmode = st["mode"]
+            root.wmodeStick = (st["modestick"] === "carplay" || st["modestick"] === "aa" || st["modestick"] === "both") ? st["modestick"] : ""
+            root.phoneUiOn = st["phoneui"] !== "off"
+            root.phoneUiForced = st["phoneuiforced"] === "stick"
             root.sshOn = st["ssh"] === "on"
             root.sshNet = st["sshnet"] ? st["sshnet"] : ""
             root.canlogOn = st["canlog"] === "on"
@@ -267,6 +275,20 @@
             ownerStatus.text = ok ? (text.length ? text.replace(/\s+$/, "") : (label + " sent"))
                                   : (label + ": no helper service (status " + status + ")")
         })
+    }
+
+    // wireless mode (CarPlay / Android Auto / both) and the phone-screen edits: saved for the next boot
+    function modeName(k) { return k === "aa" ? "Android Auto" : k === "both" ? "CarPlay + Android Auto" : "CarPlay" }
+    function setWirelessMode(k)
+    {
+        if (k !== "carplay" && k !== "aa" && k !== "both") return
+        root.wmode = k
+        root.ownerCall("/mode", "m=" + k, "Wireless mode")
+    }
+    function setPhoneUi(on)
+    {
+        root.phoneUiOn = on
+        root.ownerCall("/phoneui", on ? "on=1" : "on=0", "Phone-screen edits")
     }
 
     // ---- star button: what the home screen does itself (pp_method=owner, cp_method=home) ----
@@ -333,7 +355,7 @@
 
         Image { x: 64; y: 104; width: 64; height: 64; source: root.ownerIcon }
         Text { x: 148; y: 104; color: "#f2f4f6"; font.pixelSize: 50; font.bold: true; text: "Owner" }
-        Text { x: 150; y: 164; color: "#7b818a"; font.pixelSize: 26; text: "Wireless CarPlay, star button & diagnostics" }
+        Text { x: 150; y: 164; color: "#7b818a"; font.pixelSize: 26; text: "Wireless CarPlay / Android Auto, star button & diagnostics" }
         Rectangle {
             x: 1316; y: 108; width: 384; height: 64; radius: 12
             color: "#14161b"; border.width: 1; border.color: "#2d313a"
@@ -404,6 +426,42 @@
                                          root.ownerCall("/notice", root.noticeOn ? "on=1" : "on=0", "Start-up notice") } }
                     }
                     Text { x: 28; y: 322; color: "#8a9099"; font.pixelSize: 19; text: "Both switches apply at the next boot." }
+                }
+                // --- card: phone projection settings (mode.conf, noui; both read at the next boot) ---
+                Rectangle {
+                    id: projCard
+                    width: 560; height: 360; radius: 18
+                    color: "#15171d"; border.width: 1; border.color: "#262a33"
+                    Text { x: 28; y: 24; color: "#8a9099"; font.pixelSize: 24; font.letterSpacing: 2; text: "PHONE PROJECTION" }
+                    Text { x: 28; y: 60; width: 504; elide: Text.ElideRight; font.pixelSize: 22
+                           color: root.wmodeStick.length ? "#ffcf6b" : "#cfd3d8"
+                           text: root.wmodeStick.length ? ("USB stick sets " + root.modeName(root.wmodeStick) + " (overrides this)") : "Wireless mode" }
+                    Repeater {
+                        model: [ { k: "carplay", label: "CarPlay" }, { k: "aa", label: "Android Auto" }, { k: "both", label: "Both" } ]
+                        Rectangle {
+                            property bool sel: root.wmode === modelData.k
+                            x: 28 + index * 172; y: 96; width: 160; height: 64; radius: 12
+                            color: sel ? (wmArea.pressed ? "#1f9e71" : "#27c08a") : (wmArea.pressed ? "#2a6f8f" : "#1f222a")
+                            border.width: sel ? 0 : 1; border.color: "#2d313a"
+                            Text { anchors.centerIn: parent; color: parent.sel ? "#06130d" : "#e6e8ea"; font.pixelSize: 22
+                                   font.bold: parent.sel; text: modelData.label }
+                            MouseArea { id: wmArea; anchors.fill: parent; onClicked: root.setWirelessMode(modelData.k) }
+                        }
+                    }
+                    Rectangle {
+                        x: 28; y: 178; width: 504; height: 60; radius: 12
+                        opacity: root.phoneUiForced ? 0.5 : 1.0
+                        color: phoneUiArea.pressed ? "#1b1e25" : "#17191f"; border.width: 1; border.color: "#262a33"
+                        Text { x: 22; anchors.verticalCenter: parent.verticalCenter; color: "#cfd3d8"; font.pixelSize: 24; text: "Phone-screen edits" }
+                        Loader { anchors.right: parent.right; anchors.rightMargin: 18; anchors.verticalCenter: parent.verticalCenter
+                                 sourceComponent: omSwitchTrack; onLoaded: item.on = Qt.binding(function() { return root.phoneUiOn && !root.phoneUiForced }) }
+                        MouseArea { id: phoneUiArea; anchors.fill: parent; onClicked: root.setPhoneUi(!root.phoneUiOn) }
+                    }
+                    Text { x: 28; y: 246; width: 504; height: 50; wrapMode: Text.WordWrap; font.pixelSize: 19
+                           color: root.phoneUiForced ? "#ffcf6b" : "#8a9099"
+                           text: root.phoneUiForced ? "Forced off by iap2_noui on the USB stick."
+                                                    : "CarPlay / Android Auto button in the Bluetooth phone list, and the wireless pop-up text." }
+                    Text { x: 28; y: 316; width: 504; color: "#8a9099"; font.pixelSize: 19; text: "Both apply at the next boot." }
                 }
                 // --- card: the star button (om_starkey.sh; all off until verified on this car) ---
                 Rectangle {

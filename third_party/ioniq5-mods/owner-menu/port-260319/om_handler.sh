@@ -58,13 +58,13 @@ method=${line%% *}; rest=${line#* }; url=${rest%% *}
 path=${url%%\?*}; q=""
 case "$url" in *\?*) q=${url#*\?} ;; esac
 
-P_t=""; P_on=""; P_op=""; P_b64=""; P_ms=""; P_wait=""; P_mark=""; P_set=""; P_n=""
+P_t=""; P_on=""; P_op=""; P_b64=""; P_ms=""; P_wait=""; P_mark=""; P_set=""; P_n=""; P_m=""
 OIFS=$IFS; IFS='&'
 for kv in $q; do
   k=${kv%%=*}; v=""; [ "$k" != "$kv" ] && v=${kv#*=}
   case "$k" in
     t) P_t=$v ;; on) P_on=$v ;; op) P_op=$v ;; b64) P_b64=$v ;; ms) P_ms=$v ;;
-    wait) P_wait=$v ;; mark) P_mark=$v ;; set) P_set=$v ;; n) P_n=$v ;;
+    wait) P_wait=$v ;; mark) P_mark=$v ;; set) P_set=$v ;; n) P_n=$v ;; m) P_m=$v ;;
   esac
 done
 IFS=$OIFS
@@ -97,7 +97,8 @@ case "$path" in
     s_can=$(sh "$D/om_canlog.sh" state 2>/dev/null | tail -n 1)
     s_star=$(sh "$D/om_starkey.sh" state 2>/dev/null | tail -n 1)
     net=$(tr -cd 'A-Za-z0-9|._-' 2>/dev/null < "$RUN/ssh.net" | cut -c1-80)
-    reply 200 "carplay=$cp autostart=$(on_off "$OM/iap2/autostart") notice=$(on_off "$OM/iap2/notice_confirm") ssh=${s_ssh:-off} canlog=${s_can:-off} ${s_star:-star=off short=off long=off} sshnet=$net"
+    ms=$(mode_stick) || ms=none
+    reply 200 "carplay=$cp autostart=$(on_off "$OM/iap2/autostart") notice=$(on_off "$OM/iap2/notice_confirm") mode=$(mode_saved) modestick=$ms phoneui=$(phoneui_saved) phoneuiforced=$(phoneui_forced) ssh=${s_ssh:-off} canlog=${s_can:-off} ${s_star:-star=off short=off long=off} sshnet=$net"
     ;;
   /carplay)
     [ -f "$BRIDGE" ] || reply 200 "wireless CarPlay (addioCable) is not installed ($BRIDGE missing)"
@@ -128,6 +129,30 @@ case "$path" in
     if [ "$P_on" = 1 ]; then : > "$OM/iap2/notice_confirm"; else rm -f "$OM/iap2/notice_confirm"; fi
     mlog "$SLOG" "start-up notice auto-confirm: $(on_off "$OM/iap2/notice_confirm")"
     reply 200 "start-up notice auto-confirm: $(on_off "$OM/iap2/notice_confirm") (takes effect at the next boot)"
+    ;;
+  /mode)   # the wireless mode for the next boot: $OM/iap2/mode.conf (what payload.sh's mode-* markers write)
+    case "$P_m" in carplay|aa|both) ;; *) reply 400 "m=carplay|aa|both" ;; esac
+    [ -d "$OM/iap2" ] || reply 200 "wireless CarPlay (addioCable) is not installed"
+    if ! mode_put "$P_m"; then
+      mlog "$SLOG" "wireless mode: writing $P_m FAILED"
+      reply 200 "wireless mode: saving FAILED - unchanged ($(mode_name "$(mode_saved)"))"
+    fi
+    mlog "$SLOG" "wireless mode: $P_m (next boot)"
+    msg="Wireless mode: $(mode_name "$P_m") $(printf '\342\200\224') applies at the next boot"
+    "$SS" sh "$D/om_popup.sh" "Owner menu" "$msg" 6000 </dev/null >/dev/null 2>&1 &
+    if ms=$(mode_stick); then
+      reply 200 "$msg - but the USB stick's iap2_mode.conf ($(mode_name "$ms")) overrides it while it is plugged in"
+    fi
+    reply 200 "$msg"
+    ;;
+  /phoneui)   # phone-screen edits (phone-list CarPlay / AA button + wireless pop-up text): $OM/iap2/noui
+    onoff_param
+    [ -d "$OM/iap2" ] || reply 200 "wireless CarPlay (addioCable) is not installed"
+    if [ "$P_on" = 1 ]; then rm -f "$OM/iap2/noui"; else : > "$OM/iap2/noui"; fi
+    mlog "$SLOG" "phone-screen edits: $(phoneui_saved)"
+    m="phone-screen edits: $(phoneui_saved) (takes effect at the next boot)"
+    [ "$(phoneui_forced)" = stick ] && m="$m - but iap2_noui on the USB stick keeps them off while it is plugged in"
+    reply 200 "$m"
     ;;
   /ssh)
     onoff_param

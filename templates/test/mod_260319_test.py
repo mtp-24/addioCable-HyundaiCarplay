@@ -142,6 +142,59 @@ for hk in ("Component.onCompleted: {}", "Component.onDestruction: {}", "onExtraM
 check(not m.home_has_menu(h.replace(m.IDX, "", 1)), "home_has_menu: two pages only -> not patched")
 check(not m.home_has_menu(h + "// " + m.TAP + "\n"), "home_has_menu: a fourth tap anchor -> not patched")
 
+# ---------------------------------------------------------------- Owner page: the phone-projection card
+def card_block(src, ident):
+    a = src.index("id: " + ident)
+    a = src.rindex("Rectangle {", 0, a)
+    depth, i = 0, a
+    while True:
+        c = src[i]
+        if c == "{": depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0: return src[a:i + 1]
+        i += 1
+
+
+def num(txt, key):
+    if key == "pixelSize":
+        key = r"font\.pixelSize"
+    mm = re.search(r"(?<![A-Za-z.])" + key + r":\s*([0-9]+)(?![0-9]*\s*\*)", txt)
+    return int(mm.group(1)) if mm else None
+
+
+card = card_block(block, "projCard")
+cw, ch = num(card, "width"), num(card, "height")
+check((cw, ch) == (560, 360) and "height: 360; clip: true" in block, "Owner page: the phone-projection card is 560x360, as tall as the card strip")
+inner = card[card.index("\n") + 1:]
+items, lines = [], inner.splitlines()
+for ln in lines:
+    st = ln.strip()
+    if not re.match(r"(Text|Rectangle) \{ x: 28; y: [0-9]+", st) and not re.match(r"x: 28( \+ index \* 172)?; y: [0-9]+", st):
+        continue
+    y = num(st, "y"); rh = num(st, "height")
+    if rh is None:
+        fs = num(st, "pixelSize")
+        if fs is None:   # a Text whose font size is on the next line
+            nxt = lines[lines.index(ln) + 1]
+            fs = num(nxt, "pixelSize")
+        rh = int(round((fs or 24) * 1.4))
+    rw = num(st, "width") or 504
+    items.append((y, y + rh, rw, st[:40]))
+items.sort()
+check(len(items) == 6, "phone-projection card: title, mode line, mode buttons, switch row, note, footer found (%d)" % len(items))
+check(all(0 < y0 and y1 <= ch - 12 and 28 + iw <= cw - 28 for y0, y1, iw, _ in items),
+      "phone-projection card: every row fits inside the card with its 28 px margins")
+check(all(items[i][1] <= items[i + 1][0] for i in range(len(items) - 1)),
+      "phone-projection card: rows do not overlap: " + ", ".join("%d-%d" % (a, b) for a, b, _, _ in items))
+check(28 + 2 * 172 + 160 <= cw - 28 and 172 > 160, "phone-projection card: the three mode buttons fit side by side without touching")
+for want in ('root.ownerCall("/mode", "m=" + k', 'root.ownerCall("/phoneui", on ? "on=1" : "on=0"', '{ k: "carplay", label: "CarPlay" }',
+             '{ k: "aa", label: "Android Auto" }', '{ k: "both", label: "Both" }', 'text: "Phone-screen edits"',
+             'st["modestick"]', 'st["phoneuiforced"] === "stick"', 'Forced off by iap2_noui on the USB stick.'):
+    check(want in block, "Owner page block has: " + want)
+check(block.index("id: projCard") > block.index('"WIRELESS CARPLAY"') and block.index("id: projCard") < block.index("STAR BUTTON"),
+      "phone-projection card sits right after the wireless CarPlay card (visible without scrolling)")
+
 # ---------------------------------------------------------------- the whole build on a stub tree
 with tempfile.TemporaryDirectory() as t:
     src, dst = os.path.join(t, "fw"), os.path.join(t, "out")
