@@ -66,7 +66,7 @@ $(newer "$B/iap2_bridge.sh" "$D/templates/iap2_bridge.sh.in" "$BD/cave.s" "$BD/m
 stale="$stale
 $(newer "$B/iap2bt" "$SHARE"/src/*.rs "$SHARE/Cargo.lock" "$SHARE/Cargo.toml")"
 [ -s "$B/libcpaac.so" ] && stale="$stale
-$(newer "$B/libcpaac.so" "$D/vendor/cpaac.c" "$BD/build_cpaac_zig.sh" "$D/scripts/build-socketonly-shim.sh")"
+$(newer "$B/libcpaac.so" "$D/vendor/cpaac.c" "$D/vendor/aawireless.c" "$D/vendor/aawireless.h" "$BD/build_cpaac_zig.sh" "$D/scripts/build-socketonly-shim.sh")"
 [ -s "$B/libhudshim.so" ] && stale="$stale
 $(newer "$B/libhudshim.so" "$SHARE/hudshim/hudshim.c" "$BD/build_hudshim_zig.sh")"
 if [ -n "$(printf '%s' "$stale" | tr -d '\n')" ]; then

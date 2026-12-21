@@ -30,28 +30,37 @@ The proprietary unit files and the AP PSK are never committed or redistributed.
 ## Install
 
 1. Plug the stick into the Mac: `./install.sh /Volumes/<STICK>`.
-   It copies the bundle, backs up the existing `payload.sh`, and arms the `deploy` marker.
-   It also writes the hotspot passphrase to `iap2_ap.txt` at the root of the stick (`psk=...`,
-   24 random characters) unless the stick already has one, which is kept. The release itself
-   carries no passphrase: the unit reads it from `iap2_ap.txt` whenever the stick is inserted,
-   so keep the stick (and that file) private. To choose your own, edit the `psk=` line (8-63
-   characters, no quotes); an `ssid=` line in the same file renames the hotspot.
+   - Interactively choose **1) Apple CarPlay only** (default), **2) Android Auto only**, or **3) Both Apple CarPlay & Android Auto**, or pass `--carplay`, `--aa`, `--both`, or `--mode <carplay|aa|both>` directly.
+   - It copies the bundle, backs up the existing `payload.sh`, and arms `deploy` + `mode-<choice>` at the stick root (keeping `SHA256SUMS` intact).
+   - It also writes the hotspot passphrase to `iap2_ap.txt` at the root of the stick (`psk=...`,
+     24 random characters) unless the stick already has one, which is kept. The release itself
+     carries no passphrase: the unit reads it from `iap2_ap.txt` whenever the stick is inserted,
+     so keep the stick (and that file) private. To choose your own, edit the `psk=` line (8-63
+     characters, no quotes); an `ssid=` line in the same file renames the hotspot.
 2. Engine/accessory on, head unit fully started. Insert the stick.
    The payload runs `scripts/preflight.sh` first: root, the stock `vbtd-51` and
    `libCarPlayAppFramework.so` hashes (`260128`, `260820` or `260319`), and the Broadcom Wi-Fi radio. If
    anything differs it writes `INSTALL.log` on the stick and **changes nothing**.
-3. Supported unit: the deploy installs `/rw_data/om/iap2/*`, the boot unit and `autostart`, then
-   reboots. Leave the stick in through that reboot until CarPlay first connects: the hotspot
-   passphrase comes from `iap2_ap.txt` on the stick (the deploy also stores an owner-only copy in
-   `/rw_data/om/iap2/iap2_ap.txt`, and the unit remembers the configuration that went on air).
-4. Pair the iPhone once over Bluetooth ("Ioniq 6"); it receives the AP credentials and starts
-   CarPlay. The AP is `IONIQ6-CarPlay` (or the `ssid=` from `iap2_ap.txt`); its passphrase is
-   the `psk=` line of `iap2_ap.txt` on the stick, which the iPhone gets over Bluetooth - you only
-   need it to join the hotspot from another device. A release built with
-   `scripts/make-release.sh --with-psk` (named `-PRIVATE`) embeds the build's passphrase instead;
-   never share that one.
-5. Verify: `INSTALL.log` ends with `OK: supported`; `collected/` and
-   `/rw_data/om/iap2-bridge-boot.log` show the milestones (shim, patched vbtd, AP, `iap2bt`).
+3. Supported unit: the deploy installs `/rw_data/om/iap2/*` (including `/rw_data/om/iap2/mode.conf`),
+   the boot unit and `autostart`, then reboots. Leave the stick in through that reboot until the
+   phone first connects: the hotspot passphrase comes from `iap2_ap.txt` on the stick (the deploy
+   also stores an owner-only copy in `/rw_data/om/iap2/iap2_ap.txt`, and the unit remembers the
+   configuration that went on air).
+4. Pair your phone once over Bluetooth:
+   - **iPhone (CarPlay):** receives the 5 GHz AP credentials via iAP2 and starts Wireless CarPlay.
+   - **Android (Android Auto):** with Wireless Android Auto enabled in Android Auto settings, receives
+     the 5 GHz AP credentials via Bluetooth WPP and starts Wireless Android Auto.
+   - The AP is `IONIQ6-CarPlay` (or `Inster-CarPlay` on Hyundai Inster, or the `ssid=` from
+     `iap2_ap.txt`); its passphrase is the `psk=` line of `iap2_ap.txt` on the stick, which the
+     phone gets over Bluetooth - you only need it to join the hotspot from another device. A
+     release built with `scripts/make-release.sh --with-psk` (named `-PRIVATE`) embeds the build's
+     passphrase instead; never share that one.
+5. **Switch modes later (offline):** run `./install.sh --carplay|--aa|--both /Volumes/<STICK>` or
+   create an empty `mode-carplay`, `mode-aa`, or `mode-both` file at the root of the stick and
+   insert it in the car (updates `/rw_data/om/iap2/mode.conf` and reboots).
+6. Verify: `INSTALL.log` ends with `OK: supported`; `collected/` and
+   `/rw_data/om/iap2-bridge-boot.log` show the milestones (wireless mode, shim, patched vbtd, AP,
+   `iap2bt`).
 
 ## Logs
 

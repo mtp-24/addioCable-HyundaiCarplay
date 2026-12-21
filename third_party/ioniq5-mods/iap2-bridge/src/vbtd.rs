@@ -205,17 +205,30 @@ fn parse(xml: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
     (ifaces, children)
 }
 
-pub async fn call_i32<B>(conn: &Connection, o: &Obj, method: &str, body: &B) -> Result<i32, String>
+pub async fn call_i32_timeout<B>(
+    conn: &Connection,
+    o: &Obj,
+    method: &str,
+    body: &B,
+    timeout: Duration,
+) -> Result<i32, String>
 where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
     let reply = conn
         .call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, body);
-    let reply = tokio::time::timeout(CALL_TIMEOUT, reply)
+    let reply = tokio::time::timeout(timeout, reply)
         .await
-        .map_err(|_| format!("{method}: no reply in {} s", CALL_TIMEOUT.as_secs()))?
+        .map_err(|_| format!("{method}: no reply in {} ms", timeout.as_millis()))?
         .map_err(|e| e.to_string())?;
     reply.body().deserialize::<i32>().map_err(|e| e.to_string())
+}
+
+pub async fn call_i32<B>(conn: &Connection, o: &Obj, method: &str, body: &B) -> Result<i32, String>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    call_i32_timeout(conn, o, method, body, CALL_TIMEOUT).await
 }
 
 pub async fn attr(conn: &Connection, o: &Obj, method: &str) -> Option<String> {
@@ -232,6 +245,30 @@ pub async fn attr_bool_timed(conn: &Connection, o: &Obj, method: &str) -> Result
         .call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, &());
     let reply = tokio::time::timeout(CALL_TIMEOUT, reply).await.map_err(|_| ())?;
     Ok(reply.ok().and_then(|r| r.body().deserialize::<bool>().ok()))
+}
+
+/// A string-array attribute getter (CommonAPI `getXAttribute`, out type "as"), e.g. `getUUIDsAttribute`.
+pub async fn attr_vec(conn: &Connection, o: &Obj, method: &str) -> Option<Vec<String>> {
+    let reply = tokio::time::timeout(
+        CALL_TIMEOUT,
+        conn.call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, &()),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    reply.body().deserialize::<Vec<String>>().ok()
+}
+
+/// A u16 attribute getter (CommonAPI `getXAttribute`, out type "q"), e.g. `getVendorIdAttribute`.
+pub async fn attr_u16(conn: &Connection, o: &Obj, method: &str) -> Option<u16> {
+    let reply = tokio::time::timeout(
+        CALL_TIMEOUT,
+        conn.call_method(Some(o.bus.as_str()), o.path.as_str(), Some(o.iface.as_str()), method, &()),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    reply.body().deserialize::<u16>().ok()
 }
 
 #[cfg(test)]

@@ -27,3 +27,9 @@ Note: `libCarPlayAppFramework.so` in `260128` and `260820` has byte-identical co
 selects the matching one at runtime.
 
 The Android-based Gen5W/NEMESIS path is out of scope for this installer.
+
+## Projection modes
+
+- **Wireless Apple CarPlay (`carplay`):** car-verified on Hyundai IONIQ 6 and Hyundai Inster (`260128` / `260820`).
+- **Wireless Android Auto (`aa`) & Dual-Mode (`both`):** host-tested and live Gen5W_L QEMU VM verified; ready for physical car testing.
+- **Kia Sportage NQ5 (`260319`, this fork):** wireless CarPlay car-verified. Android Auto / `both` not tried on the car yet: the symbols `vendor/aawireless.c` looks up all resolve in the `260319` `liblinux-head-unit.so` / Qt 5.4.1 / libstdc++ 6.0.21, and the `WifiInfo` layout it writes matches `RfcommManager::setWifiConnectionInfo` there, but the hooks are not limited to known firmware builds. The installer's default stays `carplay`.

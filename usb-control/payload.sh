@@ -5,6 +5,9 @@
 #
 # Key markers (empty files at the stick root; renamed to <marker>.done after running):
 #   deploy         preflight gate -> install bundle + boot units + autostart -> reboot
+#   mode-carplay   set wireless projection mode to Apple CarPlay only (with deploy or standalone reboot)
+#   mode-aa        set wireless projection mode to Android Auto only (with deploy or standalone reboot)
+#   mode-both      set wireless projection mode to Both CarPlay & Android Auto (with deploy or standalone reboot)
 #   hudshim-off    disable the early cluster TBT filter (live pass-through + stock on next boot)
 #   hudshim-on     re-enable the early cluster TBT filter (default on)
 #   flight-box     persistent non-rebooting in-drive blackbox + snapshotter
@@ -341,7 +344,7 @@ if [ -f "$usb_root/flight-box" ]; then
 		log "flight-box: snapshot saved -> ${snap:-flight-logs} (stays armed, no reboot)"
 	fi
 	_more=0
-	for _m in deploy collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off sniff-on sniff-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
+	for _m in deploy mode-carplay mode-aa mode-both collect collect-keep reboot reboot-hu hudshim-off hudshim-on disable-ap enable-ap wiredboot wireless diag-on diag-off sniff-on sniff-off probe-wifi hud-demo capture-cluster pull-libs set-display clear-display display-stock; do
 		[ -f "$usb_root/$_m" ] && { _more=1; break; }
 	done
 	[ "$_more" -eq 1 ] || exit 0
@@ -449,6 +452,9 @@ if [ "$_collect" -eq 1 ]; then
 		[ -f "/rw_data/om/$f" ] && { cp "/rw_data/om/$f" "$usb_root/collected/$f"; log "collected $f"; }
 	done
 	[ -f /tmp/cluster-capture.out ] && { cp /tmp/cluster-capture.out "$usb_root/collected/cluster-capture.out"; log "collected cluster-capture.out"; }
+	for f in mode.conf phones.cache; do
+		[ -f "/rw_data/om/iap2/$f" ] && { cp "/rw_data/om/iap2/$f" "$usb_root/collected/$f"; log "collected $f"; }
+	done
 	mkdir -p "$usb_root/diag"
 	{
 		echo "== drm =="; ls /sys/class/drm 2>/dev/null
@@ -471,7 +477,7 @@ if [ "$_collect" -eq 1 ]; then
 		echo "== wifi wl =="; command -v wl >/dev/null 2>&1 && { wl -i wlan0 status 2>&1; wl -i wlan0 rate 2>&1; wl -i wlan0 counters 2>&1; wl -i wlan0 assoclist 2>&1; }
 		echo "== wifi iw =="; command -v iw >/dev/null 2>&1 && { iw dev wlan0 info 2>&1; iw dev wlan0 link 2>&1; iw dev wlan0 station dump 2>&1; }
 		echo "== wifi chanspec =="; command -v wl >/dev/null 2>&1 && { wl -i wlan0 chanspec 2>&1; wl -i wlan0 chanim_mode 2>&1; wl -i wlan0 chanim_stats 2>&1; wl -i wlan0 interference 2>&1; }
-		echo "== chanim switch =="; ls -l /rw_data/om/iap2/chanim_off 2>&1; grep -a 'CIM ' /rw_data/om/iap2-ap.log 2>/dev/null | tail -4
+		echo "== chanim switch =="; ls -l /rw_data/om/iap2/chanim_on /rw_data/om/iap2/chanim_off 2>&1; grep -a 'CIM ' /rw_data/om/iap2-ap.log 2>/dev/null | tail -4
 		echo "== boot service =="; cat /rw_data/om/iap2/boot.trial 2>&1; ls -l /rw_data/om/iap2/autostart /rw_data/om/iap2/once 2>&1
 		systemctl is-enabled om-iap2-boot.service 2>&1; systemctl is-active om-iap2-boot.service 2>&1
 		echo "-- failed units --"; systemctl --failed --no-legend 2>&1 | head -10
@@ -480,6 +486,11 @@ if [ "$_collect" -eq 1 ]; then
 		echo "-- descriptor --"; grep -a 'screenDisplay' /run/iap2bt/cpaac.log 2>/dev/null | tail -3; grep -a 'display override' /rw_data/om/iap2-bridge-boot.log 2>/dev/null | tail -2
 		echo "== wifi ch_switch =="; dmesg 2>/dev/null | grep -iE 'ch_switch|WLC_E_|deauth|disassoc|AP/GO' | tail -30
 		echo "== hostapd chanspec =="; grep -aE 'chanspec|obss|glitch|badplcp|knoise' /rw_data/om/iap2-ap.log 2>/dev/null | tail -20
+		echo "== wireless mode & aa =="
+		echo "-- /rw_data/om/iap2/mode.conf --"; cat /rw_data/om/iap2/mode.conf 2>&1
+		echo "-- /run/iap2bt/mode --"; cat /run/iap2bt/mode 2>&1
+		echo "-- aa state --"; ls -l /run/iap2bt/aa.ready /run/iap2bt/aa.active /run/iap2bt/aa_spp.sock 2>&1
+		echo "-- /run/iap2bt/aa.env (redacted) --"; [ -f /run/iap2bt/aa.env ] && sed 's/^psk=.*/psk=<redacted>/' /run/iap2bt/aa.env 2>&1 || echo "absent"
 	} > "$usb_root/diag/system.txt" 2>&1
 	redact_tree "$usb_root/collected"; redact_tree "$usb_root/diag"
 	if [ -f "$usb_root/collect-keep" ]; then
@@ -676,7 +687,7 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 		chsmack -a '_' "/rw_data/om/iap2/$f" 2>/dev/null || true
 		log "deployed $f"
 	done
-	for f in display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_off lane_default smooth.conf delay.conf nohudshim; do
+	for f in mode.conf display.conf display_stock margin.conf alsa.conf extra.conf sniff nosniff diag chanim_off chanim_on lane_default smooth.conf delay.conf nohudshim; do
 		[ -f "$usb_root/iap2/$f" ] || continue
 		if [ "$f" = display.conf ] && [ ! -s "$usb_root/iap2/$f" ]; then
 			log "deploy: iap2/display.conf is empty - keeping the unit's override (clear-display removes it)"
@@ -714,6 +725,23 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 		rm -f /rw_data/om/iap2/nohudshim
 		mv "$usb_root/hudshim-on" "$usb_root/hudshim-on.done" 2>/dev/null
 		log "hudshim-on with deploy"
+	fi
+	_wmode=""
+	if [ -f "$usb_root/mode-both" ]; then _wmode=both
+	elif [ -f "$usb_root/mode-aa" ]; then _wmode=aa
+	elif [ -f "$usb_root/mode-carplay" ]; then _wmode=carplay
+	fi
+	if [ -n "$_wmode" ]; then
+		printf 'mode=%s\n' "$_wmode" > /rw_data/om/iap2/mode.conf
+		open_smack /rw_data/om/iap2/mode.conf
+		for _mm in mode-carplay mode-aa mode-both; do
+			[ -f "$usb_root/$_mm" ] && mv "$usb_root/$_mm" "$usb_root/$_mm.done" 2>/dev/null
+		done
+		log "deploy: wireless mode set to $_wmode"
+	elif [ ! -f /rw_data/om/iap2/mode.conf ]; then
+		printf 'mode=both\n' > /rw_data/om/iap2/mode.conf
+		open_smack /rw_data/om/iap2/mode.conf
+		log "deploy: wireless mode defaulted to both"
 	fi
 	if [ -f "$usb_root/iap2/om-iap2-boot.service" ]; then
 		if ! rw_root; then
@@ -802,6 +830,21 @@ if [ -f "$usb_root/hudshim-on" ]; then
 fi
 
 # ---- Rebooting mode toggles ----------------------------------------------------------------
+if [ -f "$usb_root/mode-both" ] || [ -f "$usb_root/mode-aa" ] || [ -f "$usb_root/mode-carplay" ]; then
+	if [ -f "$usb_root/mode-both" ]; then _wmode=both
+	elif [ -f "$usb_root/mode-aa" ]; then _wmode=aa
+	else _wmode=carplay; fi
+	mkdir -p /rw_data/om/iap2
+	printf 'mode=%s\n' "$_wmode" > /rw_data/om/iap2/mode.conf
+	open_smack /rw_data/om/iap2/mode.conf
+	echo 0 > /rw_data/om/iap2/boot.trial
+	for _mm in mode-carplay mode-aa mode-both; do
+		[ -f "$usb_root/$_mm" ] && mv "$usb_root/$_mm" "$usb_root/$_mm.done" 2>/dev/null
+	done
+	log "mode-$_wmode: wireless mode switched to $_wmode - rebooting"
+	reboot_hu; exit 0
+fi
+
 if [ -f "$usb_root/sniff-on" ]; then
 	mkdir -p /rw_data/om/iap2; : > /rw_data/om/iap2/sniff; rm -f /rw_data/om/iap2/nosniff
 	mv "$usb_root/sniff-on" "$usb_root/sniff-on.done" 2>/dev/null
@@ -817,14 +860,15 @@ if [ -f "$usb_root/sniff-off" ]; then
 fi
 
 if [ -f "$usb_root/chanim-off" ]; then
-	mkdir -p /rw_data/om/iap2; : > /rw_data/om/iap2/chanim_off
+	# CIM off is the default now (upstream 870e415): only the chanim_on opt-out is removed
+	rm -f /rw_data/om/iap2/chanim_on /rw_data/om/iap2/chanim_off
 	mv "$usb_root/chanim-off" "$usb_root/chanim-off.done" 2>/dev/null
-	log "chanim-off: CIM disabled - rebooting"
+	log "chanim-off: CIM disabled (the default) - rebooting"
 	reboot_hu; exit 0
 fi
 
 if [ -f "$usb_root/chanim-on" ]; then
-	rm -f /rw_data/om/iap2/chanim_off
+	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/chanim_off; : > /rw_data/om/iap2/chanim_on
 	mv "$usb_root/chanim-on" "$usb_root/chanim-on.done" 2>/dev/null
 	log "chanim-on: CIM restored to firmware default - rebooting"
 	reboot_hu; exit 0

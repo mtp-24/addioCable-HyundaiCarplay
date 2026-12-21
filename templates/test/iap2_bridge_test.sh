@@ -21,6 +21,8 @@ need(){ for f in "$@"; do s=$(extract "$f"); [ -n "$s" ] || { echo "FAIL  functi
 UP=1; LOG=$W/log; : > "$LOG"
 L(){ echo "$*" >> "$LOG"; }
 alive(){ [ -n "$1" ] && [ -r "/proc/$1/stat" ] && ! awk '{exit ($3 == "Z") ? 0 : 1}' "/proc/$1/stat"; }
+# the wireless mode (upstream 870e415): CarPlay unless a test says otherwise; VHT lines on
+wireless_mode(){ echo carplay; }; no_vht_wanted(){ return 1; }
 
 # ---------------------------------------------------------------- stop_bridge
 need stop_bridge
@@ -820,7 +822,11 @@ WPA_CTRL=/var/run/wpa_supplicant; OWNER_AP_CONF=$W/no-owner.conf; SSID=T-CarPlay
 AP_COUNTRY=AU; AP_COUNTRY_BAD=""; conf_5 5745 owner > /dev/null
 command grep -qx 'country=AU' "$R/5g-wpa_ap.conf" && ok "conf_5 writes the configured country" || bad "conf_5 country: $(command grep country "$R/5g-wpa_ap.conf")"
 : > "$LOG"; AP_COUNTRY_BAD=xx; country_note; command grep -q "country='xx' in extra.conf is not two capital letters - using AU" "$LOG" && ok "country_note logs a refused value" || bad "country_note: $(cat "$LOG")"
-command grep -q 'for cc in \$AP_COUNTRY' "$TPL" && ! command grep -q 'with DK/GB' "$TPL" && ok "ap_up tries the configured country (no hard-coded DK left in the probe)" || bad "ap_up still hard-codes DK"
+command grep -q '_ccs=\$AP_COUNTRY; for cc in GB US AU' "$TPL" && command grep -q 'for cc in \$_ccs; do' "$TPL" && ! command grep -q 'with DK/GB' "$TPL" && ok "ap_up tries the configured country first, then GB/US/AU without repeats (no hard-coded DK in the probe)" || bad "ap_up still hard-codes DK"
+# the probe list itself: configured country first, no duplicates
+ccl=$(sed -n 's/^ *\(_ccs=\$AP_COUNTRY; for cc in GB US AU; do .*done\)$/\1/p' "$TPL")
+for want in "AU:AU GB US" "DK:DK GB US AU" "GB:GB US AU"; do AP_COUNTRY=${want%%:*}; eval "$ccl"; [ "$_ccs" = "${want#*:}" ] && ok "ap_up probe order for $AP_COUNTRY: $_ccs" || bad "ap_up probe order for $AP_COUNTRY: '$_ccs'"; done
+AP_COUNTRY=AU
 
 # ---------------------------------------------------------------- L8: PSK files mode 600 from creation
 umask 022; R=$W/urun8; rm -rf "$R"; mkdir -p "$R"
@@ -1250,6 +1256,34 @@ if [ -f "$PAY" ]; then
   mkdir -p "$PM/om/menu/ssh"; echo "ssh-ed25519 AAAAOURS menu" > "$PM/om/menu/ssh/authorized_keys"; echo "ssh-ed25519 AAAAOWNER x" > "$PM/rhome/.ssh/authorized_keys"; : > "$PM/usb/uninstall"
   run_ub; grep -q OWNER "$PM/rhome/.ssh/authorized_keys" && ok "payload uninstall: a different authorized_keys is left alone" || bad "payload removed a foreign key"
 else echo "SKIP  payload menu-off (not found at $PAY)"; fi
+
+# ---------------------------------------------------------------- wireless mode / aa.env / VHT (upstream 870e415, merged)
+need usb_mounts wireless_mode no_vht_wanted aa_env_mode aa_env_put
+OM=$W/wmom; rm -rf "$OM"; mkdir -p "$OM/iap2"; R=$W/wmrun; rm -rf "$R"; mkdir -p "$R"
+usb_mounts(){ [ -n "${WM_STICK:-}" ] && echo "$WM_STICK"; }
+WM_STICK=""; [ "$(wireless_mode)" = carplay ] && ok "wireless_mode: nothing configured -> carplay (the Sportage behaviour stays)" || bad "default mode $(wireless_mode)"
+echo mode=aa > "$OM/iap2/mode.conf"; [ "$(wireless_mode)" = aa ] && ok "wireless_mode: \$OM/iap2/mode.conf mode=aa" || bad "mode.conf aa -> $(wireless_mode)"
+WM_STICK=$W/wmstick; mkdir -p "$WM_STICK"; printf 'mode=both\r\n' > "$WM_STICK/iap2_mode.conf"
+[ "$(wireless_mode)" = both ] && ok "wireless_mode: the stick's iap2_mode.conf (CRLF) wins over the saved one" || bad "stick mode -> $(wireless_mode)"
+echo mode=bogus > "$WM_STICK/iap2_mode.conf"; [ "$(wireless_mode)" = carplay ] && ok "wireless_mode: an unknown value -> carplay" || bad "bogus -> $(wireless_mode)"
+rm -rf "$WM_STICK"; WM_STICK=""; rm -f "$OM/iap2/mode.conf"
+[ "$(wireless_mode)" = carplay ] && ! no_vht_wanted && ok "no_vht_wanted: off unless asked" || bad "no_vht default"
+: > "$OM/iap2/no_vht"; no_vht_wanted && ok "no_vht_wanted: \$OM/iap2/no_vht opts out of VHT80" || bad "no_vht marker ignored"; rm -f "$OM/iap2/no_vht"
+# aa.env: never in carplay mode, 600 when AppProjection runs as root, the passphrase never in the log
+pidof(){ return 1; }; chsmack(){ :; }
+: > "$LOG"; echo stale > "$R/aa.env"; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745; rc=$?
+[ "$rc" != 0 ] && [ ! -e "$R/aa.env" ] && ok "aa_env_put in carplay mode: no aa.env (a stale one is removed)" || bad "carplay aa.env rc=$rc"
+wireless_mode(){ echo both; }; echo 0 > "$OM/iap2/ap_uid"
+( umask 022; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745 ); [ "$(stat -c %a "$R/aa.env" 2>/dev/null)" = 600 ] && command grep -qx 'freq=5745' "$R/aa.env" && [ ! -e "$R/aa.env.tmp" ] && ok "aa_env_put in both mode, AppProjection uid 0: aa.env mode 600, no .tmp left" || bad "aa.env mode $(stat -c %a "$R/aa.env" 2>/dev/null)"
+echo 1234 > "$OM/iap2/ap_uid"; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745; [ "$(stat -c %a "$R/aa.env")" = 644 ] && ok "aa_env_put: a non-root AppProjection uid -> 644 so it can read it" || bad "aa.env non-root mode $(stat -c %a "$R/aa.env")"
+! command grep -q not-a-real-key "$LOG" && ok "aa.env staging logs no passphrase" || bad "aa.env passphrase in the log"
+wireless_mode(){ echo carplay; }; unset -f pidof chsmack
+# VHT lines in the 5 GHz configs unless no_vht
+command grep -q 'echo "p2p_go_vht=1"' "$TPL" && command grep -q 'if ! no_vht_wanted; then' "$TPL" && ok "conf_5 / ap_up_saved add p2p_go_ht40/p2p_go_vht unless no_vht" || bad "VHT lines missing"
+# the CarPlay-only worker keeps the stock socket buffers; AA modes raise them
+afb=$(awk '/^ap_finish\(\)/{p=1} p{print} p && /^}/{exit}' "$TPL")
+echo "$afb" | command grep -q 'rmem_max' && echo "$afb" | command grep -q '"$(wireless_mode)" = carplay ] ||' && ok "ap_finish raises rmem/wmem only outside carplay mode" || bad "ap_finish buffers: $(echo "$afb" | command grep -n mem_max)"
+OM=$W/om
 
 echo; [ "$fail" -eq 0 ] && echo "ALL PASS" || echo "SOME TESTS FAILED"
 exit "$fail"

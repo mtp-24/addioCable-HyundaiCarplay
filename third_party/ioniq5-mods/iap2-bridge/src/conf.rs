@@ -8,10 +8,39 @@ use livi_helper_stack::vehicle::Fuels;
 pub const IAP_SERVER_UUID: &str = "00000000-DECA-FADE-DECA-DEAFDECACAFF";
 pub const IAP_CLIENT_UUID: &str = "00000000-DECA-FADE-DECA-DEAFDECACAFE";
 pub const CARPLAY_UUID: &str = "EC884348-CD41-40A2-9727-575D50BF1FD3";
+pub const AA_HU_UUID: &str = "4DE17A00-52CB-11E6-BDF4-0800200C9A66";
+pub const AA_PHONE_UUID: &str = "669A0C20-0008-F4BD-E611-CB52007AE14D";
 const VBT_CONFIG: &str = "/app/data/vbt/VBTConfig.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WirelessMode {
+    CarPlay,
+    AndroidAuto,
+    Both,
+}
+
+impl WirelessMode {
+    pub fn parse(s: &str) -> Result<Self, &'static str> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "carplay" | "cp" => Ok(Self::CarPlay),
+            "aa" | "androidauto" | "android_auto" | "android-auto" => Ok(Self::AndroidAuto),
+            "both" | "all" => Ok(Self::Both),
+            _ => Err("bad mode"),
+        }
+    }
+
+    pub fn has_carplay(self) -> bool {
+        matches!(self, Self::CarPlay | Self::Both)
+    }
+
+    pub fn has_aa(self) -> bool {
+        matches!(self, Self::AndroidAuto | Self::Both)
+    }
+}
 
 #[derive(Clone)]
 pub struct Conf {
+    pub mode: WirelessMode,
     pub ssid: String,
     pub passphrase: String,
     pub channel: u32,
@@ -53,6 +82,9 @@ pub struct Conf {
     pub hud_tty: String,
     /// cluster CAN profile: "auto" (default), "3gen" (IONIQ 5/6: 0x4CC/0x4E8/0x6E7), or "2d" (Inster: 0x115/0x123/0x1E7/0x49B)
     pub hud_profile: String,
+    /// distance units on the cluster/HUD: "auto" (default; follow the phone's iAP2 units),
+    /// "metric" (m/km) or "imperial" (yards/miles)
+    pub hud_units: String,
     /// flag file touched while CarPlay guides, for libhudshim.so in micommanager; empty = none
     pub hud_own: String,
     /// Apple Maps EV routing (ev.rs): plugs in the identification + battery status; `ev=0` = off.
@@ -71,11 +103,26 @@ pub struct Conf {
     pub ev_range: Option<u16>,
     /// the charge from the car (0x2FC), written by the bridge script's DLT keeper
     pub ev_soc_file: String,
+    /// Android Auto Wireless Phone ConnectSPP UUID
+    pub aa_phone_uuid: String,
+    /// Unix socket to aawireless.c WPP RFCOMM bridge inside AppProjection
+    pub aa_sock: String,
+    /// Readiness flag written by aawireless.c once WPP socket is listening
+    pub aa_ready_file: String,
+    /// Active projection flag written by aawireless.c while :5288 is connected
+    pub aa_active_file: String,
+    /// Control socket to tear down an active Android Auto :5288 session cleanly
+    pub aa_ctrl_sock: String,
+    /// Control socket to tear down an active CarPlay :7000 session cleanly
+    pub cp_ctrl_sock: String,
+    /// Persistent MAC -> protocol cache (`ios` / `android`)
+    pub phone_cache_file: String,
 }
 
 impl std::fmt::Debug for Conf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Conf")
+            .field("mode", &self.mode)
             .field("ssid", &self.ssid)
             .field("passphrase", &"<redacted>")
             .field("channel", &self.channel)
@@ -114,6 +161,13 @@ impl std::fmt::Debug for Conf {
             .field("ev_soc", &self.ev_soc)
             .field("ev_range", &self.ev_range)
             .field("ev_soc_file", &self.ev_soc_file)
+            .field("aa_phone_uuid", &self.aa_phone_uuid)
+            .field("aa_sock", &self.aa_sock)
+            .field("aa_ready_file", &self.aa_ready_file)
+            .field("aa_active_file", &self.aa_active_file)
+            .field("aa_ctrl_sock", &self.aa_ctrl_sock)
+            .field("cp_ctrl_sock", &self.cp_ctrl_sock)
+            .field("phone_cache_file", &self.phone_cache_file)
             .finish()
     }
 }
@@ -147,7 +201,15 @@ impl Conf {
             .or_else(|| json_str(&vbt, "Default Device Name"))
             .unwrap_or_else(|| "Ioniq 5".to_string());
 
-        let listen = get("listen", &format!("{IAP_SERVER_UUID}:iAP2,{CARPLAY_UUID}:CarPlay"))
+        let mode = WirelessMode::parse(&get("mode", "carplay"))?;
+        let default_listen = match mode {
+            WirelessMode::CarPlay => format!("{IAP_SERVER_UUID}:iAP2,{CARPLAY_UUID}:CarPlay"),
+            WirelessMode::AndroidAuto => format!("{AA_HU_UUID}:Android Auto"),
+            WirelessMode::Both => {
+                format!("{IAP_SERVER_UUID}:iAP2,{CARPLAY_UUID}:CarPlay,{AA_HU_UUID}:Android Auto")
+            }
+        };
+        let listen = get("listen", &default_listen)
             .split(',')
             .filter_map(|e| e.trim().rsplit_once(':'))
             .map(|(u, n)| (u.to_string(), n.to_string()))
@@ -161,6 +223,7 @@ impl Conf {
         let (fuel, fuel_ignored) = parse_fuel(&fuel_raw);
 
         Ok(Conf {
+            mode,
             ssid: get("ssid", "Ioniq5-CarPlay"),
             passphrase: get("passphrase", "change-me-carplay"),
             channel: get("channel", "6").parse().map_err(|_| "bad channel")?,
@@ -186,9 +249,14 @@ impl Conf {
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.trim().parse().map_err(|_| "bad connect_early"))
                 .collect::<Result<_, _>>()?,
-            connect_after_bt: match get("connect_after_bt", "").trim() {
-                "" => None,
-                s => Some(s.parse().map_err(|_| "bad connect_after_bt")?),
+            // absent = 1 s (upstream 870e415); an explicit empty value (e.g. in extra.conf) or 0 = off
+            connect_after_bt: match kv.get("connect_after_bt").map(|v| v.trim()) {
+                None => Some(1),
+                Some("") => None,
+                Some(s) => {
+                    let n: u64 = s.parse().map_err(|_| "bad connect_after_bt")?;
+                    (n > 0).then_some(n)
+                }
             },
             state_file: get("state_file", "/run/iap2bt/state"),
             tunnel_up: get("tunnel_up", "/run/iap2bt/cptun.up"),
@@ -196,6 +264,7 @@ impl Conf {
             shim_identity: get("shim_identity", "/run/iap2bt/cpaac.pk"),
             hud_tty: get("hud_tty", "/dev/ttyS1"),
             hud_profile: get("hud_profile", "auto"),
+            hud_units: get("hud_units", "auto"),
             hud_own: get("hud_own", "/run/om_hud_own"),
             ev: get("ev", "1") != "0" && fuel.is_none_or(|f| f.electric),
             fuel,
@@ -213,6 +282,13 @@ impl Conf {
             link_max_packet: get("link_max_packet", "1024").parse().map_err(|_| "bad link_max_packet")?,
             link_rto_ms: get("link_rto_ms", "3000").parse().map_err(|_| "bad link_rto_ms")?,
             link_retries: get("link_retries", "10").parse().map_err(|_| "bad link_retries")?,
+            aa_phone_uuid: get("aa_phone_uuid", AA_PHONE_UUID),
+            aa_sock: get("aa_sock", "/run/iap2bt/aa_spp.sock"),
+            aa_ready_file: get("aa_ready_file", "/run/iap2bt/aa.ready"),
+            aa_active_file: get("aa_active_file", "/run/iap2bt/aa.active"),
+            aa_ctrl_sock: get("aa_ctrl_sock", "/run/iap2bt/aa_ctrl.sock"),
+            cp_ctrl_sock: get("cp_ctrl_sock", "/run/iap2bt/cp_ctrl.sock"),
+            phone_cache_file: get("phone_cache_file", "/rw_data/om/iap2/phones.cache"),
         })
     }
 }
@@ -301,7 +377,8 @@ mod tests {
 
     #[test]
     fn connect_after_bt_parses() {
-        assert_eq!(load("").unwrap().connect_after_bt, None);
+        assert_eq!(load("").unwrap().connect_after_bt, Some(1));
+        assert_eq!(load("connect_after_bt=0\n").unwrap().connect_after_bt, None);
         assert_eq!(load("connect_after_bt=3\n").unwrap().connect_after_bt, Some(3));
         assert!(load("connect_after_bt=x\n").is_err());
     }
@@ -370,5 +447,55 @@ mod tests {
         let dbg = format!("{c:?}");
         assert!(!dbg.contains("12345678"), "Debug output must never leak AP passphrase: {dbg}");
         assert!(dbg.contains("passphrase: \"<redacted>\""));
+    }
+
+    #[test]
+    fn wireless_mode_and_default_listen_lists() {
+        use super::{AA_HU_UUID, AA_PHONE_UUID, CARPLAY_UUID, IAP_SERVER_UUID, WirelessMode};
+
+        // Omitted mode defaults to CarPlay
+        let c = load("").unwrap();
+        assert_eq!(c.mode, WirelessMode::CarPlay);
+        assert!(c.mode.has_carplay() && !c.mode.has_aa());
+        assert_eq!(
+            c.listen,
+            vec![
+                (IAP_SERVER_UUID.to_string(), "iAP2".to_string()),
+                (CARPLAY_UUID.to_string(), "CarPlay".to_string()),
+            ]
+        );
+        assert_eq!(c.aa_phone_uuid, AA_PHONE_UUID);
+        assert_eq!(c.aa_sock, "/run/iap2bt/aa_spp.sock");
+        assert_eq!(c.aa_ready_file, "/run/iap2bt/aa.ready");
+        assert_eq!(c.aa_active_file, "/run/iap2bt/aa.active");
+        assert_eq!(c.aa_ctrl_sock, "/run/iap2bt/aa_ctrl.sock");
+        assert_eq!(c.cp_ctrl_sock, "/run/iap2bt/cp_ctrl.sock");
+        assert_eq!(c.phone_cache_file, "/rw_data/om/iap2/phones.cache");
+
+        // Android Auto mode
+        for s in ["aa", "AA", "androidauto", "android_auto", "android-auto"] {
+            let c = load(&format!("mode={s}\n")).unwrap();
+            assert_eq!(c.mode, WirelessMode::AndroidAuto);
+            assert!(!c.mode.has_carplay() && c.mode.has_aa());
+            assert_eq!(c.listen, vec![(AA_HU_UUID.to_string(), "Android Auto".to_string())]);
+        }
+
+        // Both mode
+        for s in ["both", "BOTH", "all"] {
+            let c = load(&format!("mode={s}\n")).unwrap();
+            assert_eq!(c.mode, WirelessMode::Both);
+            assert!(c.mode.has_carplay() && c.mode.has_aa());
+            assert_eq!(
+                c.listen,
+                vec![
+                    (IAP_SERVER_UUID.to_string(), "iAP2".to_string()),
+                    (CARPLAY_UUID.to_string(), "CarPlay".to_string()),
+                    (AA_HU_UUID.to_string(), "Android Auto".to_string()),
+                ]
+            );
+        }
+
+        // Invalid mode
+        assert!(load("mode=invalid\n").is_err());
     }
 }

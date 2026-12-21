@@ -1,5 +1,38 @@
 # Changelog
 
+## 2026-12-21 (Multi-device projection switching, 5 GHz VHT80 & 60 FPS Wireless Android Auto, popup `<b>` fix, Linux host build)
+
+- **Multi-device wireless projection switching (`src/main.rs`, `src/aa.rs`, `src/vbtd.rs`, `vendor/aawireless.c`, `vendor/cpaac.c`, `templates/iap2_bridge.sh.in` — reported by `@GooseyTheLucy`, live Gen5W_L VM verified under enforcing Smack):**
+  - Fixed kernel Smack blocking `BluetoothHMI` (`App::bluetooth`) -> `iap2bt` (`_`) loopback requests by setting `SMACK64IPIN="*"` / `SMACK64IPOUT="@"` and `Access-Control-Allow-Origin: *` on `127.0.0.1:7099` (started immediately at `iap2bt` boot) and running `bt_ui_bind` + `popup_bind` in both `boot` and `on)`.
+  - Added Smack-`*` session teardown control sockets `/run/iap2bt/aa_ctrl.sock` (`requestByeByeMessage(DEVICE_SWITCH)` + `:5288` socket shutdown + `closeTcpConnection(1)` + `clearWifiConnectionInfo`) and `/run/iap2bt/cp_ctrl.sock` (closing wireless `:7000` AirPlay RTSP sockets while leaving wired USB CarPlay untouched) so switching cleanly hands over between `CarPlay <-> Android Auto`, `CarPlay <-> CarPlay`, and `Android Auto <-> Android Auto`.
+  - Added `BtReconnectWatch::set_preferred` (30 s switch lock), automatic `com.lge.bluetooth.device.Connect` when tapping a paired phone whose Bluetooth ACL/HFP is disconnected, instant iOS/Android classification from `vbtd` attributes (`UUIDs`, `EirUuid128`, `Modalias`, Apple `VendorId` `0x004C`/`0x05AC`), 6 s explicit `ConnectSPP` D-Bus timeout, and same-turn alternate-protocol fallback in `both` mode.
+  - Hardened `bt_ui_bind` across `eco3.0`, `new2.0`, and `genesis` (`z: 2`, `preIMG_btn_bt_popup_138` on `genesis`, `switching` highlight feedback) and added `textFormat: Text.StyledText` to `SystemPopup` `typeB.qml` so OEM wireless strings render bold **`an approved USB cable`** instead of raw `<b>` tags.
+- **High-throughput 60 FPS Wireless Android Auto & fast startup (`vendor/aawireless.c`, `templates/iap2_bridge.sh.in`, `src/conf.rs`, `src/main.rs`):**
+  - Unlocked Linux's 6 MB `tcp_rmem` autotuner on `:5288` by interposing `liblinux-head-unit.so`'s hardcoded 16 KB `SO_RCVBUF` lock, applied `TCP_NODELAY`, `TCP_QUICKACK`, `SO_PRIORITY=5` (802.11e WMM `AC_VI` video queue), and `IP_TOS=0x88` on both listener and accepted `:5288` sockets, and raised kernel `rmem_max`/`wmem_max` to 4 MB.
+  - Interposed `LinuxVideoSinkBase::addSupportedConfigurations` in `libAAPMediaFramework.so` to raise `max_unacked` from `3` to `8` frames so 60 FPS H.264 streaming no longer stalls on Wi-Fi `MediaAck` RTT.
+  - Enabled 5 GHz 802.11ac 80 MHz (`VHT80` / `HT40`, 433 Mbps PHY) on `wpa_supplicant` `mode=2` AP via `p2p_go_ht40=1` + `p2p_go_vht=1` (opt-out `no_vht`), expanded 5 GHz regulatory fallback across `DK GB US AU`, enabled `wl chanim_mode 0` by default (opt-out `chanim_on`), enabled `connect_after_bt=1` (1 s car-initiated `ConnectSPP`) by default, and pre-staged `aa.env` from cached `boot-ap.conf`.
+- **Linux host build support (`build/iap2-bridge/build_iap2bt.sh`, `build/iap2-bridge/build_cpaac_zig.sh`, `.gitignore` — contributed by `@GooseyTheLucy` in PR #5).**
+
+## 2026-12-21 (Wireless Android Auto & Dual-Mode `carplay` / `aa` / `both` support — VM-verified)
+
+- **USB setup selector & offline mode switching (`install.sh`, `usb-control/payload.sh`, `templates/iap2_bridge.sh.in`):**
+  - `./install.sh` now supports interactive mode selection (`1) Apple CarPlay only`, `2) Android Auto only`, `3) Both Apple CarPlay & Android Auto [default]`) as well as CLI flags (`--carplay`, `--aa` / `--android-auto`, `--both`, `--mode <carplay|aa|both>`), arming a stick-root `mode-<choice>` marker so `SHA256SUMS` remains untouched.
+  - `usb-control/payload.sh` applies `mode-carplay` / `mode-aa` / `mode-both` during `deploy` or as standalone rebooting toggles, writing `/rw_data/om/iap2/mode.conf`, and collects `mode.conf`, `phones.cache`, and redacted AA runtime state in `diag/system.txt`.
+  - `templates/iap2_bridge.sh.in` stages `/run/iap2bt/mode` before `AppProjection` starts, writes `/run/iap2bt/aa.env` on AP bring-up and channel changes, syncs `mode=` into `iap2bt.conf`, selects the matching OEM BluetoothHMI switcher icon (`img_projection_ios_*`, `img_projection_android_*`, or `img_projection_nor`/`_sel`), and skips `libhudshim.so` in `aa`-only mode.
+  - Clean-room, zero-`ptrace`, single-daemon architecture: in-process `AppProjection` Qt meta-object warmup + native `liblinux-head-unit.so` 5 GHz WPP channel injection (`vendor/aawireless.c`, tracked by `scripts/make-release.sh`) paired with `iap2bt`'s dual-protocol RFCOMM router and per-MAC phone family cache.
+  - **Verification:** Wireless CarPlay remains car-verified on Hyundai IONIQ 6 & Inster (`260128`/`260820`); Wireless Android Auto and dual-mode are host-tested and live Gen5W_L QEMU VM verified (**not yet verified on a physical car**).
+
+## 2026-12-21 (Hyundai Inster: TBT list card above 400 m)
+
+- **2D TBT list (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`, reported by `@Keevy`):** above 400 m the Inster
+  cluster swaps the junction arrow for its upcoming-turns list card. The `2d` profile never sent that list, so the
+  cluster showed its animated "loading" bars until the turn was within 400 m. `Profile::Classic2D` now sends the 2D
+  TBT list the way the Inster's own `AppNavi` does (`sendClusterTBTListInfo_Linux` / `sendClusterTBTListTPInfo_Linux`,
+  layout as road-tested in `cohaolain/ndg`): `0x507` + `0x3CA` (item 1 = the current maneuver's distance, items 2/3 =
+  the next maneuvers when the phone gives their distance) and the `F2` names (far icons + road) on TP `0x49B`, blanked
+  first with `F2 00 00`. Rerouting sends the empty list (all `FF`); guidance end clears `0x507`/`0x3CA` and the names.
+  `Profile::Gen3` (IONIQ 5/6) is unchanged. Unit-tested; **not yet verified on the car**.
+
 ## 2026-12-20 (Hyundai Inster `Classic2D` far-mode & roundabout TBT fix, stale-bundle guard, PSK redaction)
 
 - **Hyundai Inster (`Profile::Classic2D`) cluster TBT fix (`third_party/ioniq5-mods/iap2-bridge/src/hud.rs`, `hudshim/hudshim.c` — reported with drive log by `@Keevy`, cross-checked against `cohaolain/ndg` 2D `AppNavi` RE):**
@@ -9,6 +42,15 @@
 - **Release packaging guard & log privacy (`scripts/make-release.sh`, `third_party/ioniq5-mods/iap2-bridge/src/conf.rs`):**
   - `scripts/make-release.sh` now fails closed with rebuild instructions whenever `build/iap2-bridge/bundle/` is older than Rust/C/template sources or missing `libcpaac.so` / `libhudshim.so` when unit build inputs are present, preventing `git pull && ./scripts/make-release.sh` from silently re-packaging stale binaries.
   - Redacted `passphrase` in `Conf`'s `Debug` implementation so `iap2bt.log` never logs the car's Wi-Fi AP PSK in cleartext.
+
+## 2026-12-19 (Cluster/HUD distances in yards/miles, tested on IONIQ 5)
+
+- **Imperial cluster/HUD TBT distances (`src/hud.rs`, `src/conf.rs`, `src/main.rs` — contributed and car-verified on IONIQ 5 by `@thewillwilson`):**
+  - Decoded the Gen3 cluster distance-unit encoding from factory-navigation captures on an IONIQ 5 (`260128`): unit nibble `0` = metres, `1` = km (whole + tenths), `2` = miles (whole + tenths), `4` = yards (the value is yards); `0x4E8` byte 6 is `0x60` metric / `0x50` imperial.
+  - `hud.rs` now encodes `0x4CC`, `0x63E`, `0x641` and `0x4E8` distances in the unit the phone reports (`distance_to_maneuver_units` / `distance_remaining_units`, iAP2/LIVI `NavigationDistanceUnit`), with a magnitude fallback (yards below ~0.2 mi) when the phone sends none, instead of hardcoding metric. Metric output is unchanged.
+  - Added `hud_units` (`auto` default: follow the phone; `metric`; `imperial`) in `src/conf.rs`; e.g. `hud_units=imperial` in `iap2_extra.conf` forces yards/miles.
+  - Known limit: the compact near-maneuver `0x4CC` form has no unit field and stays in metres.
+  - Added unit tests pinning the encoding to the captured IONIQ 5 frames (`enc()` / `sub_for()`).
 
 ## 2026-12-19 (Zero-restart early `libhudshim.so` filter, `>= 1 km` cluster/HUD TBT distances, and session stability)
 

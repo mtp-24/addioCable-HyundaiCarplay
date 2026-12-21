@@ -51,7 +51,8 @@ const FAST_IDS_2D: [u16; 2] = [0x115, 0x1E7];
 
 /// Cluster CAN profile:
 /// - `Gen3`: 3rd-gen / E-GMP (IONIQ 5/6, EV6): 0x4CC, 0x63E, 0x640, 0x4E8, TP 0x6E7, TP 0x680/0x681 (LE)
-/// - `Classic2D`: classic 2D cluster (Hyundai Inster): 0x115, 0x123, 0x1E7, TP 0x49B (BE distances; never touches 0x4E8)
+/// - `Classic2D`: classic 2D cluster (Hyundai Inster): 0x115, 0x123, 0x1E7, TBT list 0x507/0x3CA, TP 0x49B
+///   (F0 street, F2 list names, F4 destination; BE distances; never touches 0x4E8)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
     Gen3,
@@ -198,6 +199,27 @@ pub fn text_list(codes: &[u8], street: &str) -> Vec<u8> {
     m.extend([0, 0, 0]);
     m
 }
+/// 2D TBT list names on 0x49B (AppNavi `sendClusterTBTListTPInfo_Linux`): F2 <count> <3 far icons>
+/// <item 1 road, UTF-16LE> 00 00 00, at most 80 bytes (the road is cut at 72 bytes, never inside a
+/// surrogate pair).
+pub fn text_list_2d(codes: &[u8], street: &str) -> Vec<u8> {
+    let mut m = vec![0xF2, codes.len().min(3) as u8];
+    m.extend((0..3).map(|i| codes.get(i).copied().unwrap_or(0)));
+    let mut road: Vec<u8> = Vec::new();
+    for c in street.chars() {
+        let mut buf = [0u16; 2];
+        let units = c.encode_utf16(&mut buf);
+        if road.len() + units.len() * 2 > 72 {
+            break;
+        }
+        road.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+    }
+    m.extend(road);
+    m.extend([0, 0, 0]);
+    m
+}
+/// 0x507 / 0x3CA with no list items (AppNavi's "no turn" value)
+const LIST_EMPTY: [u8; 8] = [0xFF; 8];
 const BLANK_STREET: [u8; 3] = [0xF0, 0, 0];
 const BLANK_LIST: [u8; 3] = [0xF2, 0, 0];
 const BLANK_DEST: [u8; 3] = [0xF4, 0, 0];
@@ -366,6 +388,96 @@ fn le(v: u32) -> [u8; 2] {
     (v.min(0xFFFE) as u16).to_le_bytes()
 }
 
+/// Cluster/HUD distance units. Auto follows the phone's iAP2 route-guidance units
+/// (`distance_*_units`); metric/imperial force the system.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Units {
+    #[default]
+    Auto,
+    Metric,
+    Imperial,
+}
+
+impl Units {
+    pub fn parse(s: &str) -> Units {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "metric" | "km" | "m" => Units::Metric,
+            "imperial" | "mi" | "mile" | "miles" | "yd" | "us" | "uk" => Units::Imperial,
+            _ => Units::Auto,
+        }
+    }
+}
+
+/// The car's distance-unit nibble, decoded from the IONIQ 5 cluster capture:
+/// 0 = metres, 1 = km (whole + tenths), 2 = miles (whole + tenths), 4 = yards (value is yards).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sub {
+    Meters,
+    Km,
+    Miles,
+    Yards,
+}
+
+const M_PER_MILE: f64 = 1609.344;
+const M_PER_YARD: f64 = 0.9144;
+/// below this (~0.2 mi) an imperial distance with no explicit phone unit is shown in yards
+const YARDS_BELOW_M: u32 = 322;
+
+/// iAP2/LIVI NavigationDistanceUnit: 1=m, 2/3=km, 4/5=miles, 6=feet, 7=yards.
+fn unit_is_imperial(u: Option<u8>) -> Option<bool> {
+    match u {
+        Some(4) | Some(5) | Some(6) | Some(7) => Some(true),
+        Some(1) | Some(2) | Some(3) => Some(false),
+        _ => None,
+    }
+}
+
+/// Pick the sub-unit for one distance given the resolved system and the phone's own unit (if any).
+fn sub_for(dist_m: u32, imperial: bool, phone_unit: Option<u8>) -> Sub {
+    if imperial {
+        match phone_unit {
+            Some(4) | Some(5) => Sub::Miles,
+            Some(6) | Some(7) => Sub::Yards,
+            _ => {
+                if dist_m < YARDS_BELOW_M {
+                    Sub::Yards
+                } else {
+                    Sub::Miles
+                }
+            }
+        }
+    } else {
+        match phone_unit {
+            Some(1) => Sub::Meters,
+            Some(2) | Some(3) => Sub::Km,
+            _ => {
+                if dist_m < 1000 {
+                    Sub::Meters
+                } else {
+                    Sub::Km
+                }
+            }
+        }
+    }
+}
+
+/// Encode a distance (metres) in the given sub-unit: (unit nibble, value for the LE field, tenths).
+fn enc(dist_m: u32, sub: Sub) -> (u8, u16, u8) {
+    match sub {
+        Sub::Meters => (0, dist_m.min(0xFFFE) as u16, 0),
+        Sub::Km => (1, (dist_m / 1000).min(0xFFFE) as u16, ((dist_m % 1000) / 100) as u8),
+        Sub::Yards => (
+            4,
+            ((dist_m as f64 / M_PER_YARD).round() as u32).min(0xFFFE) as u16,
+            0,
+        ),
+        Sub::Miles => {
+            let tenths = (dist_m as f64 / (M_PER_MILE / 10.0)).round() as u32;
+            (2, (tenths / 10).min(0xFFFE) as u16, (tenths % 10) as u8)
+        }
+    }
+}
+
 fn be(v: u32) -> [u8; 2] {
     (v.min(0xFFFE) as u16).to_be_bytes()
 }
@@ -390,6 +502,8 @@ struct Route {
     current: Vec<u16>,
     dist_to_maneuver: Option<u32>,
     dist_remaining: Option<u32>,
+    dist_to_maneuver_units: Option<u8>,
+    dist_remaining_units: Option<u8>,
     time_remaining: Option<u64>,
     road: Option<String>,
     dest: Option<String>,
@@ -426,6 +540,8 @@ pub struct Hud {
     /// the flag file for libhudshim.so ("" = none); with profile 2d also `<own>.2d` (own_2d())
     pub own: String,
     owned_at: Option<Instant>,
+    /// distance units on the cluster/HUD (default Auto: follow the phone)
+    pub units: Units,
 }
 
 /// Smack label `*` on `path` (anyone may read it); 0 on success, the error in errno otherwise
@@ -492,6 +608,7 @@ impl Hud {
             now_utc: system_utc,
             own: String::new(),
             owned_at: None,
+            units: Units::Auto,
         }
     }
 
@@ -591,6 +708,8 @@ impl Hud {
             r.current = list.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
         }
         r.dist_to_maneuver = m.distance_to_maneuver.or(r.dist_to_maneuver);
+        r.dist_to_maneuver_units = m.distance_to_maneuver_units.or(r.dist_to_maneuver_units);
+        r.dist_remaining_units = m.distance_remaining_units.or(r.dist_remaining_units);
         if before.1 != r.current {
             r.near = false;
         }
@@ -705,12 +824,15 @@ impl Hud {
                     (0x115, [0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0]),
                     (0x123, [0xFF, 0xFF, 0xFF, 0xC0, 0xFF, 0xFF, 0xFF, 0x00]),
                     (0x1E7, [0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0x00]),
+                    (0x507, LIST_EMPTY),
+                    (0x3CA, LIST_EMPTY),
                     (0x115, [0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0]),
                 ]
                 .iter()
                 .map(|(id, d)| can(*id, d))
                 .collect();
                 v.push(tp(0x49B, &BLANK_STREET));
+                v.push(tp(0x49B, &BLANK_LIST));
                 v.push(tp(0x49B, &BLANK_DEST_2D));
                 v
             }
@@ -735,6 +857,8 @@ impl Hud {
                 }
                 Profile::Classic2D => {
                     f.can.push((0x115, [mode, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xF0]));
+                    f.can.push((0x507, LIST_EMPTY));
+                    f.can.push((0x3CA, LIST_EMPTY));
                     f.dest = r.dest.as_deref().map(text_destination_2d);
                 }
             }
@@ -764,35 +888,43 @@ impl Hud {
 
         match self.profile {
             Profile::Gen3 => {
+                // Resolve the unit system once for the whole route. Auto follows the phone's iAP2
+                // route-guidance units; if the phone sent none, Auto stays metric (stock behaviour).
+                let imp = match self.units {
+                    Units::Metric => false,
+                    Units::Imperial => true,
+                    Units::Auto => unit_is_imperial(r.dist_to_maneuver_units.or(r.dist_remaining_units))
+                        .unwrap_or(false),
+                };
                 let d = le(dist);
                 f.can.push((0x4CC, if near {
                     [lk.mode, 0, 0, lk.arrow, d[0], d[1], 0, 0]
-                } else if dist < 1000 {
-                    [lk.code, 0, 0, 0xFF, d[0], d[1], 0xF0, 0]
                 } else {
-                    let km = le(dist / 1000);
-                    [lk.code, 0, 0, 0xFF, km[0], km[1], 0xF1, (((dist % 1000) / 100) << 4) as u8]
+                    let (nb, val, t) = enc(dist, sub_for(dist, imp, r.dist_to_maneuver_units));
+                    let v = le(val as u32);
+                    [lk.code, 0, 0, 0xFF, v[0], v[1], 0xF0 | nb, t << 4]
                 }));
-                let list_entry = |m_opt: Option<u32>| -> (u8, u8, [u8; 2]) {
+                // (unit nibble, tenths, LE value) for the 0x63E / 0x641 list entries
+                let list_entry = |m_opt: Option<u32>, unit: Option<u8>| -> (u8, u8, [u8; 2]) {
                     match m_opt {
                         None => (0x0F, 0x0F, [0xFF, 0xFF]),
-                        Some(v) if v < 1000 => (0x00, 0x00, le(v)),
-                        Some(v) => (0x01, ((v % 1000) / 100) as u8, le(v / 1000)),
+                        Some(v) => {
+                            let (nb, val, t) = enc(v, sub_for(v, imp, unit));
+                            (nb, t, le(val as u32))
+                        }
                     }
                 };
                 let next = |k: u16| cur.and_then(|c| c.checked_add(k)).and_then(|i| r.maneuvers.get(&i));
                 let next_gap = |k: u16| (!arrived).then(|| next(k)).flatten().map(|n| n.distance_between.unwrap_or(0));
-                let (u1, t1, w1) = list_entry(Some(dist));
-                let (u2, t2, w2) = list_entry(next_gap(1));
-                let (u3, t3, w3) = list_entry(next_gap(2));
+                let (u1, t1, w1) = list_entry(Some(dist), r.dist_to_maneuver_units);
+                let (u2, t2, w2) = list_entry(next_gap(1), None);
+                let (u3, t3, w3) = list_entry(next_gap(2), None);
                 f.can.push((0x63E, [(t1 << 4) | u1, (t3 << 4) | t2, w1[0], w1[1], w2[0], w2[1], w3[0], w3[1]]));
                 f.can.push((0x640, [d[0], d[1], 0, 0, 0xFF, 0xFF, 0xFF, bar(dist, near)]));
-                f.can.push((0x4E8, if rem < 1000 {
-                    let x = le(rem);
-                    [0x00, eh, em, arrow, x[0], x[1], 0x60, 0]
-                } else {
-                    let x = le(rem / 1000);
-                    [((((rem % 1000) / 100) as u8) << 4) | 0x01, eh, em, arrow, x[0], x[1], 0x60, 0]
+                f.can.push((0x4E8, {
+                    let (nb, val, t) = enc(rem, sub_for(rem, imp, r.dist_remaining_units));
+                    let x = le(val as u32);
+                    [(t << 4) | nb, eh, em, arrow, x[0], x[1], if imp { 0x50 } else { 0x60 }, 0]
                 }));
                 f.can.push((0x641, [0xFF, 0xFF, 0xFF, (u2 << 4) | u1, u3, 0xFF, 0xFF, 0xFF]));
                 f.dest = r.dest.as_deref().filter(|s| !s.is_empty()).map(text_destination);
@@ -837,6 +969,50 @@ impl Hud {
                         [0x10 | tenth, eh, em, 0x00, x[0], x[1], 0x09, 0x00]
                     }));
                 }
+                // TBT list (AppNavi `sendClusterTBTListInfo_Linux`, as cohaolain/ndg sends it on the
+                // Inster). Above 400 m the cluster shows this list card instead of the junction
+                // arrow; without it, it shows its "loading" bars.
+                //   0x507 [u1<<4|t1] [t2<<4|t3] <d1 BE> <d2 BE> <d3 BE>
+                //   0x3CA [u1<<4|t1] [t2<<4|u2] <d1 BE> <d2 BE> <d3 BE>
+                // u = 0 m / 1 km, t = tenth of a km; a missing item is F nibbles / FF FF. Items 2/3
+                // are the next maneuvers, only when the phone gives their distance.
+                let list_dist = |m: u32| -> (u8, u8, [u8; 2]) {
+                    if m < 1000 { (0, 0, be(m.min(9999))) } else { (1, ((m % 1000) / 100) as u8, be((m / 1000).min(999))) }
+                };
+                let next = |k: u16| cur.and_then(|c| c.checked_add(k)).and_then(|i| r.maneuvers.get(&i));
+                let items: Vec<(u8, u32)> = if arrived {
+                    Vec::new()
+                } else {
+                    (1..3)
+                        .map_while(|k| {
+                            let n = next(k)?;
+                            Some((look_for_profile(n, self.profile).code, n.distance_between?))
+                        })
+                        .collect()
+                };
+                let (u1, t1, w1) = list_dist(dist);
+                let mut f507 = LIST_EMPTY;
+                let mut f3ca = LIST_EMPTY;
+                f507[0] = (u1 << 4) | t1;
+                f507[2..4].copy_from_slice(&w1);
+                if let Some(&(_, d2)) = items.first() {
+                    let (u2, t2, w2) = list_dist(d2);
+                    f507[1] = (t2 << 4) | 0x0F;
+                    f3ca[1] = (t2 << 4) | u2;
+                    f507[4..6].copy_from_slice(&w2);
+                    if let Some(&(_, d3)) = items.get(1) {
+                        let (_, t3, w3) = list_dist(d3);
+                        f507[1] = (t2 << 4) | t3;
+                        f507[6..8].copy_from_slice(&w3);
+                    }
+                }
+                f3ca[0] = f507[0];
+                f3ca[2..8].copy_from_slice(&f507[2..8]);
+                f.can.push((0x507, f507));
+                f.can.push((0x3CA, f3ca));
+                let mut codes = vec![lk.code];
+                codes.extend(items.iter().map(|&(c, _)| c));
+                f.list = Some(text_list_2d(&codes, &street));
                 f.dest = r.dest.as_deref().filter(|s| !s.is_empty()).map(text_destination_2d);
                 f.street = (!street.is_empty()).then(|| text_street(&street));
             }
@@ -870,10 +1046,10 @@ impl Hud {
         if f.street != self.sent.street {
             out.push(tp(tp_id, f.street.as_deref().unwrap_or(&BLANK_STREET)));
         }
-        if self.profile == Profile::Gen3 && f.list != self.sent.list {
-            out.push(tp(0x6E7, &BLANK_LIST));
+        if f.list != self.sent.list {
+            out.push(tp(tp_id, &BLANK_LIST));
             if let Some(l) = &f.list {
-                out.push(tp(0x6E7, l));
+                out.push(tp(tp_id, l));
             }
         }
         if self.profile == Profile::Gen3 && f.lanes != self.sent.lanes {
@@ -1140,6 +1316,45 @@ pub fn demo_route() -> Vec<(u64, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Pins the imperial encoding to the real IONIQ 5 cluster frames captured 2026-12-19
+    // (collected/hud-shim.log). 0x4E8 destination: 1.2 mi -> d0=0x22, d4d5=01 00; 270 yd ->
+    // d0=0x04, d4d5=0E 01. 0x4CC/0x63E turn: 100 yd -> value 100, unit nibble 4.
+    #[test]
+    fn imperial_enc_matches_ioniq5_capture() {
+        // 1.2 mi destination (~1931 m): nibble 2 (miles), whole 1, tenths 2
+        let (nb, val, t) = enc(1931, Sub::Miles);
+        assert_eq!((nb, t), (2, 2));
+        assert_eq!(le(val as u32), [0x01, 0x00]);
+        // 270 yd (~247 m): nibble 4 (yards), value 270 LE = 0E 01
+        let (nb, val, t) = enc(247, Sub::Yards);
+        assert_eq!((nb, t), (4, 0));
+        assert_eq!(le(val as u32), [0x0E, 0x01]);
+        // 100 yd turn (~91 m): value 100 LE = 64 00
+        let (nb, val, _) = enc(91, Sub::Yards);
+        assert_eq!((nb, le(val as u32)), (4, [0x64, 0x00]));
+        // metric unchanged: 670 m -> nibble 0, value 670; 1500 m -> nibble 1 km, tenths 5
+        assert_eq!(enc(670, Sub::Meters), (0, 670, 0));
+        assert_eq!(enc(1500, Sub::Km), (1, 1, 5));
+    }
+
+    #[test]
+    fn sub_for_follows_phone_and_magnitude() {
+        // phone unit wins
+        assert_eq!(sub_for(300, true, Some(7)), Sub::Yards);
+        assert_eq!(sub_for(50, true, Some(4)), Sub::Miles);
+        // imperial, no phone unit: magnitude switch at ~0.2 mi
+        assert_eq!(sub_for(247, true, None), Sub::Yards);
+        assert_eq!(sub_for(1931, true, None), Sub::Miles);
+        // metric
+        assert_eq!(sub_for(500, false, None), Sub::Meters);
+        assert_eq!(sub_for(1500, false, None), Sub::Km);
+        // iAP2/LIVI unit classification
+        assert_eq!(unit_is_imperial(Some(7)), Some(true));
+        assert_eq!(unit_is_imperial(Some(4)), Some(true));
+        assert_eq!(unit_is_imperial(Some(2)), Some(false));
+        assert_eq!(unit_is_imperial(None), None);
+    }
 
     fn unhex(s: &str) -> Vec<u8> {
         s.split_whitespace().map(|h| u8::from_str_radix(h, 16).unwrap()).collect()
@@ -1451,8 +1666,120 @@ mod tests {
         // 0x1E7: 1.5 km -> byte0 = 0x15, 12:30, BE 1 km (0x0001), 0x09 0x00
         assert_eq!(f.can[2], (0x1E7, [0x15, 12, 30, 0x00, 0x00, 0x01, 0x09, 0x00]));
         assert!(f.can.iter().all(|(id, _)| *id != 0x4E8), "never emit 0x4E8 on 2D");
-        assert!(f.list.is_none());
+        // TBT list: one item (82 m, no next maneuver) -> item 2/3 empty
+        assert_eq!(f.can[3], (0x507, [0x00, 0xFF, 0x00, 0x52, 0xFF, 0xFF, 0xFF, 0xFF]));
+        assert_eq!(f.can[4], (0x3CA, [0x00, 0xFF, 0x00, 0x52, 0xFF, 0xFF, 0xFF, 0xFF]));
+        assert_eq!(f.list, Some(text_list_2d(&[0x43], "R132")));
         assert!(f.lanes.is_none());
+    }
+
+    fn frame_of(f: &Frames, id: u16) -> [u8; 8] {
+        f.can.iter().find(|(i, _)| *i == id).map(|(_, d)| *d).unwrap_or_else(|| panic!("no 0x{id:03X} in {:?}", f.can))
+    }
+
+    #[test]
+    fn inster_2d_tbt_list_507_3ca_and_f2_names_match_appnavi() {
+        let mut h = Hud::new_with_profile("", Profile::Classic2D, "test");
+        h.now_utc = || 12 * 3600;
+        let man = |i: u16, kind: u8, angle: Option<i16>, between: Option<u32>, road: &str| {
+            RouteGuidanceManeuverUpdate {
+                display_component_id: Some(0),
+                index: Some(i),
+                description: None,
+                maneuver_type: Some(kind),
+                after_maneuver_road_name: Some(road.into()),
+                distance_between: between,
+                distance_between_display: None,
+                distance_between_units: None,
+                driving_side: Some(1),
+                junction_type: angle.map(|_| 1),
+                junction_element_angles: Vec::new(),
+                exit_angle: angle,
+                linked_lane_guidance: None,
+                exit_info: None,
+            }
+            .encode()
+        };
+        h.on_frame(&man(0, 2, None, None, "Main St"));               // right turn
+        h.on_frame(&man(1, 1, None, Some(1500), "Clara Rd"));        // left, 1.5 km after #0
+        h.on_frame(&man(2, 28, Some(-90), Some(350), "Patrick St")); // LHT roundabout, 350 m after #1
+        h.on_frame(&man(3, 1, None, None, "No Distance Rd"));        // phone gave no gap: never listed
+        let upd = |cur: u16, to: u32| {
+            let mut u = RouteGuidanceUpdate::decode(&demo_route()[4].1).unwrap();
+            u.current_maneuver_list = Some(cur.to_be_bytes().to_vec());
+            u.distance_to_maneuver = Some(to);
+            u.distance_remaining = Some(to + 5000);
+            u.encode()
+        };
+
+        // 2,540 m far: 0x115 far km form; list item 1 = 2.5 km, item 2 = 1.5 km, item 3 = 350 m
+        h.on_frame(&upd(0, 2540));
+        let f = h.frames().unwrap();
+        assert_eq!(frame_of(&f, 0x115), [0x43, 0, 0, 0xFF, 0x00, 0x02, 0x1F, 0xF5]);
+        assert_eq!(frame_of(&f, 0x507), [0x15, 0x50, 0x00, 0x02, 0x00, 0x01, 0x01, 0x5E]);
+        assert_eq!(frame_of(&f, 0x3CA), [0x15, 0x51, 0x00, 0x02, 0x00, 0x01, 0x01, 0x5E]);
+        assert_eq!(f.list, Some(text_list_2d(&[0x43, 0x46, 0xC9], "Main St")));
+
+        // 600 m far: item 1 in metres
+        h.on_frame(&upd(0, 600));
+        let f = h.frames().unwrap();
+        assert_eq!(frame_of(&f, 0x507), [0x00, 0x50, 0x02, 0x58, 0x00, 0x01, 0x01, 0x5E]);
+        assert_eq!(frame_of(&f, 0x3CA), [0x00, 0x51, 0x02, 0x58, 0x00, 0x01, 0x01, 0x5E]);
+
+        // on #2: next (#3) has no distance from the phone -> only item 1, list icon = 2D roundabout far code
+        h.on_frame(&upd(2, 300));
+        let f = h.frames().unwrap();
+        assert_eq!(frame_of(&f, 0x507), [0x00, 0xFF, 0x01, 0x2C, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(frame_of(&f, 0x3CA), [0x00, 0xFF, 0x01, 0x2C, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(f.list, Some(text_list_2d(&[0xC9], "Patrick St")));
+
+        // arrived: arrival icon 71, no following items
+        let mut u = RouteGuidanceUpdate::decode(&upd(3, 0)).unwrap();
+        u.state = Some(2);
+        h.on_frame(&u.encode());
+        let f = h.frames().unwrap();
+        assert_eq!(frame_of(&f, 0x507), [0x00, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(f.list.as_deref().map(|l| l[..5].to_vec()), Some(vec![0xF2, 1, 0x71, 0, 0]));
+
+        // rerouting: list emptied (all FF) and the names blanked
+        let mut u = RouteGuidanceUpdate::decode(&upd(0, 600)).unwrap();
+        u.state = Some(5);
+        h.on_frame(&u.encode());
+        let f = h.frames().unwrap();
+        assert_eq!(frame_of(&f, 0x507), LIST_EMPTY);
+        assert_eq!(frame_of(&f, 0x3CA), LIST_EMPTY);
+        assert!(f.list.is_none());
+    }
+
+    #[test]
+    fn inster_2d_list_names_fit_80_bytes_and_are_cleared_at_the_end() {
+        let l = text_list_2d(&[0x43, 0x46, 0xC9], &"x".repeat(50));
+        assert_eq!(l.len(), 80, "F2 + count + 3 icons + 72 bytes of road + 00 00 00");
+        assert_eq!(&l[l.len() - 3..], &[0, 0, 0]);
+        // a surrogate pair is never split at the 72-byte cut
+        let l = text_list_2d(&[0x43], &format!("{}\u{1F697}", "y".repeat(35)));
+        assert_eq!(l.len(), 5 + 70 + 3);
+        assert_eq!(text_list_2d(&[0x41], ""), vec![0xF2, 1, 0x41, 0, 0, 0, 0, 0]);
+
+        // what goes to the micom: names on 0x49B (blank first, as AppNavi), and the end clears 0x507/0x3CA + F2
+        let (tx, rx) = mpsc::sync_channel(HUD_QUEUE_CAP);
+        let mut h = Hud::new_with_profile("", Profile::Classic2D, "test");
+        h.out = Some(tx);
+        for (_, f) in demo_route().into_iter().take(5) {
+            h.on_frame(&f);
+        }
+        let wire: Vec<Vec<u8>> = rx.try_iter().flatten().map(|o| match o { Out::Can(w) | Out::Tp(_, w) => w }).collect();
+        let f = h.frames().unwrap();
+        let blank = wire.iter().position(|w| *w == wire_tp(0x49B, &BLANK_LIST)).expect("F2 00 00 before the list");
+        let names = wire.iter().position(|w| *w == wire_tp(0x49B, f.list.as_deref().unwrap())).expect("F2 names on 0x49B");
+        assert!(blank < names);
+        assert!(wire.contains(&wire_can(0x507, &frame_of(&f, 0x507))));
+        assert!(!wire.iter().any(|w| w.len() > 5 && w[4..6] == [0x06, 0xE7]), "2D never uses the 3gen text id 0x6E7");
+        h.end("test");
+        let wire: Vec<Vec<u8>> = rx.try_iter().flatten().map(|o| match o { Out::Can(w) | Out::Tp(_, w) => w }).collect();
+        for want in [wire_can(0x507, &LIST_EMPTY), wire_can(0x3CA, &LIST_EMPTY), wire_tp(0x49B, &BLANK_LIST), wire_tp(0x49B, &BLANK_DEST_2D)] {
+            assert!(wire.contains(&want), "end must send {want:02x?}");
+        }
     }
 
     #[test]
