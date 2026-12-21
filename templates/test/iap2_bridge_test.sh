@@ -23,6 +23,7 @@ L(){ echo "$*" >> "$LOG"; }
 alive(){ [ -n "$1" ] && [ -r "/proc/$1/stat" ] && ! awk '{exit ($3 == "Z") ? 0 : 1}' "/proc/$1/stat"; }
 # the wireless mode (upstream 870e415): CarPlay unless a test says otherwise; VHT lines on
 wireless_mode(){ echo carplay; }; no_vht_wanted(){ return 1; }
+MODEFAIL=$W/run.mode.failed
 session_mode(){ wireless_mode; }   # the real one (snapshot in $R/mode) is tested in the wireless-mode section
 
 # ---------------------------------------------------------------- stop_bridge
@@ -1411,7 +1412,7 @@ rm -rf "$R"/.rput.*
 # a failed mode write leaves no mode file (readers fall back to carplay), logged
 : > "$LOG"; ( run_put(){ cat > /dev/null; return 1; }; wireless_mode(){ echo both; }; stage_mode )
 [ ! -e "$R/mode" ] && command grep -q 'writing .*mode FAILED' "$LOG" && ok "stage_mode: a failed write removes the old mode file and is logged" || bad "mode fail: $(cat "$R/mode" 2>/dev/null) $(cat "$LOG")"
-rm -f "$R/mode.failed"
+rm -f "$MODEFAIL"
 # mv -T: a directory re-planted between the removal and the rename does not receive the file
 if ( cd "$W" && rm -rf mvt && mkdir -p mvt/d && : > mvt/f && ! mv -fT mvt/f mvt/d 2>/dev/null && [ -e mvt/f ] ); then
   rm -rf "$W/mvt"; rm -f "$R/mode"; mkdir -p "$R/mode"
@@ -1437,10 +1438,23 @@ wae; command grep -qx 'psk=sess-pass-09' "$R/aa.env" 2>/dev/null && ok "write_aa
 # stage_mode could not write $R/mode: mode.failed -> session_mode says carplay (as libcpaac / aawireless)
 : > "$LOG"; echo mode=both > "$OM/iap2/mode.conf"; echo aa > "$R/mode"
 ( eval "$WMREAL"; usb_mounts(){ :; }; run_put(){ cat > /dev/null; return 1; }; stage_mode; echo "$WMODE" > "$W/wmode" )
-[ ! -e "$R/mode" ] && [ -f "$R/mode.failed" ] && [ "$(sm)" = carplay ] && [ "$(cat "$W/wmode")" = carplay ] && command grep -q 'FAILED - this session runs as carplay (saved: both' "$LOG" \
+[ ! -e "$R/mode" ] && [ -f "$MODEFAIL" ] && [ ! -e "$R/mode.failed" ] && [ "$(sm)" = carplay ] && [ "$(cat "$W/wmode")" = carplay ] && command grep -q 'FAILED - this session runs as carplay (saved: both' "$LOG" \
   && ok "stage_mode, write failed: no mode file, mode.failed set, session_mode carplay (mode.conf says both), logged" || bad "mode.failed: $(ls "$R") sm=$(sm) $(cat "$LOG")"
 ( eval "$WMREAL"; usb_mounts(){ :; }; stage_mode )
-[ ! -e "$R/mode.failed" ] && [ "$(cat "$R/mode")" = both ] && [ "$(sm)" = both ] && ok "stage_mode, written again: mode.failed removed, session_mode follows the snapshot" || bad "mode.failed not cleared: $(ls "$R")"
+[ ! -e "$MODEFAIL" ] && [ "$(cat "$R/mode")" = both ] && [ "$(sm)" = both ] && ok "stage_mode, written again: mode.failed removed, session_mode follows the snapshot" || bad "mode.failed not cleared: $(ls "$R")"
+# a mode.failed planted in the world-writable $R (file or directory) is not the marker
+for kind in file dir; do
+  rm -rf "$R/mode.failed"; if [ $kind = dir ]; then mkdir -p "$R/mode.failed"; else : > "$R/mode.failed"; fi
+  ( eval "$WMREAL"; usb_mounts(){ :; }; stage_mode )
+  [ "$(cat "$R/mode")" = both ] && [ "$(sm)" = both ] && ok "session_mode: a $kind planted at \$R/mode.failed does not override the snapshot" || bad "planted mode.failed $kind: sm=$(sm)"
+done
+rm -rf "$R/mode.failed"
+# the real marker is cleared by off (clear_run_dir)
+: > "$MODEFAIL"; [ "$(sm)" = carplay ] || bad "marker ignored"
+( eval "$(extract clear_run_dir)"; clear_run_dir ); mkdir -p "$R"
+[ ! -e "$MODEFAIL" ] && ok "clear_run_dir (off / uninstall) removes the stage failure marker outside \$R" || bad "MODEFAIL kept by clear_run_dir"
+[ "$(command grep -c 'MODEFAIL=/run/iap2bt.mode.failed' "$TPL")" = 1 ] && ok "the marker lives at /run/iap2bt.mode.failed (root 755 /run, not the 1777 run dir)" || bad "MODEFAIL path"
+echo both > "$R/mode"
 # audio_bind (also run by a manual audio / wired) keeps an existing session snapshot
 abx(){ ( eval "$(extract audio_bind)"; eval "$WMREAL"; usb_mounts(){ :; }
   FW=$W/fw.so; A=$W/acp; CPAAC_REAL=$W/real.so; CPAAC_SHA=goodsha; CPAACLOG=$W/cpaac.log
@@ -1449,11 +1463,11 @@ abx(){ ( eval "$(extract audio_bind)"; eval "$WMREAL"; usb_mounts(){ :; }
   audio_bind "$W/lib.so" ) 2>/dev/null; }
 rm -f "$W/staged"; echo both > "$R/mode"; echo mode=aa > "$OM/iap2/mode.conf"; abx
 [ ! -e "$W/staged" ] && [ "$(cat "$W/abmode")" = both ] && [ "$(cat "$R/mode")" = both ] && ok "audio_bind mid-session: the snapshot (both) stays, no re-stage from the changed mode.conf (aa)" || bad "audio_bind restaged: $(cat "$W/staged" 2>/dev/null) mode=$(cat "$W/abmode" 2>/dev/null)"
-rm -f "$R/mode"; : > "$R/mode.failed"; rm -f "$W/staged"; abx
+rm -f "$R/mode"; : > "$MODEFAIL"; rm -f "$W/staged"; abx
 [ ! -e "$W/staged" ] && [ "$(cat "$W/abmode")" = carplay ] && ok "audio_bind after a failed stage: no re-stage, carplay" || bad "audio_bind mode.failed: $(cat "$W/abmode" 2>/dev/null)"
-rm -f "$R/mode.failed"; rm -f "$W/staged"; abx
+rm -f "$MODEFAIL"; rm -f "$W/staged"; abx
 [ "$(cat "$W/staged" 2>/dev/null)" = staged ] && ok "audio_bind with no session yet: stages the mode" || bad "audio_bind did not stage"
-rm -f "$R/aa.env" "$R/mode" "$R/mode.failed" "$OM/iap2/mode.conf"
+rm -f "$R/aa.env" "$R/mode" "$MODEFAIL" "$OM/iap2/mode.conf"
 # only stage_mode (the snapshot) and hudshim_early (before any session) read wireless_mode() directly
 [ "$(command grep -c '\$(wireless_mode)' "$TPL")" = 2 ] && command grep -q 'WMODE=\$(wireless_mode)' "$TPL" && command grep -q '"\$(wireless_mode)" = aa ] && { L "hudshim early' "$TPL" \
   && [ "$(command grep -c '\$(session_mode)' "$TPL")" -ge 10 ] && ok "every runtime consumer (aa.env writers, waiter, buffers, bt_ui_bind, write_conf, bootrun, status) uses session_mode" || bad "wireless_mode readers: $(command grep -n '\$(wireless_mode)' "$TPL" | cut -c1-80)"
