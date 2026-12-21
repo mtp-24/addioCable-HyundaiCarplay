@@ -31,7 +31,7 @@ USB=${1:-}
 # The real secrets, one per line (>= 8 chars, quotes stripped, $references skipped) -> stdout.
 redact_secrets() {
 	{
-		for _f in /rw_data/om/iap2/*.conf /rw_data/om/iap2/b/*.conf /run/iap2bt/*.conf /run/iap2bt/*wpa_ap.conf \
+		for _f in /rw_data/om/iap2/*.conf /rw_data/om/iap2/b/*.conf /run/iap2bt/*.conf /run/iap2bt/*wpa_ap.conf /run/iap2bt/aa.env \
 		          /etc/wpa_supplicant/*.conf /rw_data/om/iap2/iap2_ap.txt "${usb_root:-${USB:-/nonexistent}}/iap2_ap.txt" /media/usb*/iap2_ap.txt /media/usb/*/iap2_ap.txt; do
 			[ -f "$_f" ] || continue
 			sed -n -e 's/^[[:space:]]*passphrase[[:space:]]*=//p' -e 's/^[[:space:]]*psk[[:space:]]*=//p' \

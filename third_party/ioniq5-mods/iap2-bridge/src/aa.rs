@@ -259,12 +259,19 @@ impl PhoneCache {
         self.entries.iter().rev().find(|(m, _)| m == &mac).map(|(_, p)| *p)
     }
 
+    #[allow(dead_code)] // the worker uses record_deferred; kept for the unit tests
     pub fn record(&mut self, mac_or_path: &str, proto: SppProto) {
-        let Some(mac) = extract_mac(mac_or_path) else {
-            return;
-        };
+        if let Some(snap) = self.record_deferred(mac_or_path, proto) {
+            snap.write();
+        }
+    }
+
+    /// [`Self::record`] without the file write: the snapshot to write, if anything changed. The
+    /// worker writes it in a blocking task, outside the select loop and without the cache lock.
+    pub fn record_deferred(&mut self, mac_or_path: &str, proto: SppProto) -> Option<CacheSnapshot> {
+        let mac = extract_mac(mac_or_path)?;
         if self.entries.last().is_some_and(|(m, p)| m == &mac && *p == proto) {
-            return;
+            return None;
         }
         let changed = self.entries.iter().find(|(m, _)| m == &mac).map(|(_, p)| *p) != Some(proto);
         self.entries.retain(|(m, _)| m != &mac);
@@ -273,19 +280,10 @@ impl PhoneCache {
             let drop_n = self.entries.len() - MAX_CACHE_ENTRIES;
             self.entries.drain(..drop_n);
         }
-        if changed {
-            self.save();
-        }
+        (changed && !self.path.is_empty()).then(|| self.snapshot())
     }
 
-    fn save(&self) {
-        if self.path.is_empty() {
-            return;
-        }
-        let path = Path::new(&self.path);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+    fn snapshot(&self) -> CacheSnapshot {
         let mut out = String::new();
         for (mac, proto) in &self.entries {
             let tag = match proto {
@@ -294,8 +292,24 @@ impl PhoneCache {
             };
             out.push_str(&format!("{mac}={tag}\n"));
         }
+        CacheSnapshot { path: self.path.clone(), contents: out }
+    }
+}
+
+/// The phone cache's file contents at one moment, to be written outside the lock.
+pub struct CacheSnapshot {
+    path: String,
+    contents: String,
+}
+
+impl CacheSnapshot {
+    pub fn write(&self) {
+        let path = Path::new(&self.path);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let tmp = format!("{}.tmp", self.path);
-        if std::fs::write(&tmp, out).is_ok() {
+        if std::fs::write(&tmp, &self.contents).is_ok() {
             let _ = std::fs::rename(&tmp, &self.path);
         }
     }
@@ -595,6 +609,22 @@ mod tests {
         let reloaded2 = PhoneCache::load(path);
         assert_eq!(reloaded2.get("AA:BB:CC:DD:EE:01"), None);
         assert_eq!(reloaded2.get("00:11:22:33:44:27"), Some(SppProto::AndroidAuto));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn record_deferred_writes_nothing_itself_and_only_reports_changes() {
+        let p = std::env::temp_dir().join(format!("phone_cache_deferred_{}.txt", std::process::id()));
+        let path = p.to_str().unwrap();
+        let _ = std::fs::remove_file(&p);
+        let mut cache = PhoneCache::load(path);
+        let snap = cache.record_deferred("aa:bb:cc:dd:ee:01", SppProto::CarPlay).expect("a new phone is a change");
+        assert!(!p.exists(), "record_deferred must not touch the file");
+        assert!(cache.record_deferred("AA:BB:CC:DD:EE:01", SppProto::CarPlay).is_none(), "same answer again: no write");
+        snap.write();
+        assert_eq!(PhoneCache::load(path).get("aa:bb:cc:dd:ee:01"), Some(SppProto::CarPlay));
+        assert!(cache.record_deferred("aa:bb:cc:dd:ee:01", SppProto::AndroidAuto).is_some(), "a changed protocol is a change");
+        assert!(PhoneCache::load("").record_deferred("aa:bb:cc:dd:ee:01", SppProto::CarPlay).is_none(), "no file configured: nothing to write");
         let _ = std::fs::remove_file(&p);
     }
 

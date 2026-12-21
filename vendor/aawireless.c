@@ -201,13 +201,50 @@ static void cxx_str_destroy(const AawSyms *syms, CxxString *s)
 	s->u.buf[0] = '\0';
 }
 
+/* DeviceManager via RfcommManager::mDeviceManagerCallback (+8 holds the DeviceManager, checked on
+ * 260319). No fallback to the raw CAndroidAutoMain member offset: it is not validated on every
+ * build, and a wrong pointer would crash AppProjection. Callers handle NULL. */
 static void *get_device_manager(void *aa_main, void **p_dm_cb)
 {
+	static int logged;
+	(void)aa_main;
 	if (p_dm_cb && *p_dm_cb) {
 		void *dm = *((void **)(*p_dm_cb) + 1);
 		if (dm) return dm;
 	}
-	return *(void **)((char *)aa_main + 0x80160);
+	if (!__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) {
+		cpaac_log_ext("aaw: DeviceManager not reachable via RfcommManager::mDeviceManagerCallback (%s) - DeviceManager calls skipped",
+			      p_dm_cb ? "not set yet" : "symbol missing");
+	}
+	return NULL;
+}
+
+/* the AA TCP port: the phone's :5288 connection after the Wi-Fi handover */
+#define AAW_TCP_PORT 5288
+
+/* local port of an INET stream socket, or -1 */
+static int inet_stream_lport(int fd, int *family)
+{
+	struct sockaddr_storage local;
+	socklen_t llen = sizeof(local);
+	int stype = 0;
+	socklen_t slen = sizeof(stype);
+	if (fd < 0 || getsockname(fd, (struct sockaddr *)&local, &llen) != 0) return -1;
+	if (local.ss_family != AF_INET && local.ss_family != AF_INET6) return -1;
+	if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) != 0 || stype != SOCK_STREAM) return -1;
+	if (family) *family = local.ss_family;
+	return (local.ss_family == AF_INET)
+		? ntohs(((struct sockaddr_in *)&local)->sin_port)
+		: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
+}
+
+/* fd is (still) a connected :5288 AA TCP socket - not a reused fd number (e.g. CarPlay :7000) */
+static int is_aa_tcp_client(int fd)
+{
+	struct sockaddr_storage peer;
+	socklen_t plen = sizeof(peer);
+	return inet_stream_lport(fd, NULL) == AAW_TCP_PORT &&
+	       getpeername(fd, (struct sockaddr *)&peer, &plen) == 0;
 }
 
 static void read_aa_env(AaEnv *env)
@@ -273,13 +310,19 @@ static int set_nonblock(int fd)
 }
 
 static void teardown_pty(const AawSyms *syms, void *aa_main,
-			 int *rfcomm_fd, int *pty_m, char *pty_path, size_t pty_path_cap,
+			 int *rfcomm_fd, int *pty_m, int *pty_s, char *pty_path, size_t pty_path_cap,
 			 int *was_established, double *handover_deadline_ms,
 			 FwdBuf *pty_to_bt, FwdBuf *bt_to_pty)
 {
 	if (*rfcomm_fd >= 0) {
 		close(*rfcomm_fd);
 		*rfcomm_fd = -1;
+	}
+	/* the session is over: forget the TCP fd, AppProjection may close it and reuse the number */
+	(void)__atomic_exchange_n(&g_aa_tcp_fd, -1, __ATOMIC_ACQ_REL);
+	if (*pty_s >= 0) {
+		close(*pty_s);
+		*pty_s = -1;
 	}
 	int have_path = (pty_path && pty_path[0] != '\0');
 	CxxString path_cxx;
@@ -315,13 +358,15 @@ static void teardown_pty(const AawSyms *syms, void *aa_main,
 }
 
 static int force_teardown_aa(const AawSyms *syms, void *aa_main,
-			     int *rfcomm_fd, int *pty_m, char *pty_path, size_t pty_path_cap,
+			     int *rfcomm_fd, int *pty_m, int *pty_s, char *pty_path, size_t pty_path_cap,
 			     int *was_established, double *handover_deadline_ms,
 			     FwdBuf *pty_to_bt, FwdBuf *bt_to_pty)
 {
 	int est = (syms->is_aap_est && syms->is_aap_est(aa_main) != 0);
 	int tracked_fd = __atomic_load_n(&g_aa_tcp_fd, __ATOMIC_ACQUIRE);
+	if (tracked_fd >= 0 && !is_aa_tcp_client(tracked_fd)) tracked_fd = -1;
 	if (!est && !*was_established && *pty_m < 0 && *rfcomm_fd < 0 && tracked_fd < 0) {
+		(void)__atomic_exchange_n(&g_aa_tcp_fd, -1, __ATOMIC_ACQ_REL);
 		unlink(AAW_ACTIVE_FILE);
 		return 0;
 	}
@@ -341,18 +386,8 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 	}
 
 	int tfd = __atomic_exchange_n(&g_aa_tcp_fd, -1, __ATOMIC_ACQ_REL);
-	if (tfd >= 0) {
-		struct sockaddr_storage local, peer;
-		socklen_t llen = sizeof(local), plen = sizeof(peer);
-		int stype = 0;
-		socklen_t slen = sizeof(stype);
-		if (getsockname(tfd, (struct sockaddr *)&local, &llen) == 0 &&
-		    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
-		    getsockopt(tfd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
-		    stype == SOCK_STREAM &&
-		    getpeername(tfd, (struct sockaddr *)&peer, &plen) == 0) {
-			(void)shutdown(tfd, SHUT_RDWR);
-		}
+	if (tfd >= 0 && is_aa_tcp_client(tfd)) {
+		(void)shutdown(tfd, SHUT_RDWR);
 	}
 
 	void *dm = get_device_manager(aa_main, syms->p_dm_cb);
@@ -366,7 +401,7 @@ static int force_teardown_aa(const AawSyms *syms, void *aa_main,
 		snprintf(saved_path, sizeof(saved_path), "%s", pty_path);
 	}
 
-	teardown_pty(syms, aa_main, rfcomm_fd, pty_m, pty_path, pty_path_cap,
+	teardown_pty(syms, aa_main, rfcomm_fd, pty_m, pty_s, pty_path, pty_path_cap,
 		     was_established, handover_deadline_ms, pty_to_bt, bt_to_pty);
 
 	if (dm && syms->clear_dlm && saved_path[0] != '\0') {
@@ -463,19 +498,12 @@ static void tune_accepted_aa_client(int cfd)
 		return;
 	}
 	int saved_errno = errno;
-	struct sockaddr_storage local;
-	socklen_t llen = sizeof(local);
-	if (getsockname(cfd, (struct sockaddr *)&local, &llen) == 0 &&
-	    (local.ss_family == AF_INET || local.ss_family == AF_INET6)) {
-		uint16_t lport = (local.ss_family == AF_INET)
-			? ntohs(((struct sockaddr_in *)&local)->sin_port)
-			: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
-		if (lport == 5288) {
-			SetsockoptFn fn = real_setsockopt_fn();
-			if (fn) apply_aa_tcp_tuning(fn, cfd, local.ss_family);
-			__atomic_store_n(&g_aa_tcp_fd, cfd, __ATOMIC_RELEASE);
-			cpaac_log_ext("aaw: accepted :5288 client fd=%d (TCP_NODELAY + TCP_QUICKACK + WMM AC_VI)", cfd);
-		}
+	int family = 0;
+	if (inet_stream_lport(cfd, &family) == AAW_TCP_PORT) {
+		SetsockoptFn fn = real_setsockopt_fn();
+		if (fn) apply_aa_tcp_tuning(fn, cfd, family);
+		__atomic_store_n(&g_aa_tcp_fd, cfd, __ATOMIC_RELEASE);
+		cpaac_log_ext("aaw: accepted :5288 client fd=%d (TCP_NODELAY + TCP_QUICKACK + WMM AC_VI)", cfd);
 	}
 	errno = saved_errno;
 }
@@ -496,24 +524,19 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 	    access(CPAAC_RUNDIR "/aa.stock_rcvbuf", F_OK) != 0) {
 		int req = *(const int *)optval;
 		if (req > 0 && req < 262144) {
-			struct sockaddr_storage local;
-			socklen_t llen = sizeof(local);
-			int stype = 0;
-			socklen_t slen = sizeof(stype);
-			if (getsockname(fd, (struct sockaddr *)&local, &llen) == 0 &&
-			    (local.ss_family == AF_INET || local.ss_family == AF_INET6) &&
-			    getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
-			    stype == SOCK_STREAM) {
+			int saved_errno = errno;
+			int family = 0;
+			/* only the AA :5288 sockets (listener and the phone's connection): CarPlay's
+			 * and everything else in AppProjection keep the buffers they ask for */
+			if (inet_stream_lport(fd, &family) == AAW_TCP_PORT) {
 				struct sockaddr_storage peer;
 				socklen_t plen = sizeof(peer);
 				int is_client = (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0);
-				uint16_t lport = (local.ss_family == AF_INET)
-					? ntohs(((struct sockaddr_in *)&local)->sin_port)
-					: ntohs(((struct sockaddr_in6 *)&local)->sin6_port);
-				if (is_client && lport == 5288) {
+				if (is_client) {
 					__atomic_store_n(&g_aa_tcp_fd, fd, __ATOMIC_RELEASE);
 				}
-				apply_aa_tcp_tuning(fn, fd, local.ss_family);
+				errno = saved_errno;
+				apply_aa_tcp_tuning(fn, fd, family);
 				cpaac_log_ext("aaw: unlocked 6MB tcp_rmem autotuning + WMM AC_VI QoS on fd=%d (skipped %d B SO_RCVBUF lock, client=%d)",
 					      fd, req, is_client);
 				return 0;
@@ -741,6 +764,12 @@ static void *aaw_thread(void *arg)
 
 	int rfcomm_fd = -1;
 	int pty_m = -1;
+	/* our own handle on the PTY slave, held for the PTY's lifetime: with no slave open the master
+	 * reports POLLHUP/EIO on every poll and the loop below would spin at 100 % until AppProjection
+	 * opens the slave (and again between its close and our teardown). Session end is detected by
+	 * isAAPEstablished / the handover timer, never by the master's HUP, so holding it changes
+	 * nothing else; we never read or write it, so AppProjection still gets every byte. */
+	int pty_s = -1;
 	char pty_path[128] = "";
 	int was_established = 0;
 	double handover_deadline_ms = 0.0;
@@ -789,8 +818,9 @@ static void *aaw_thread(void *arg)
 					ssize_t n = read(cfd, cmd, sizeof(cmd) - 1);
 					if (n > 0) cmd[n] = '\0';
 				}
-				if (strstr(cmd, "DISCONNECT") != NULL || cmd[0] == '\0') {
-					(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+				/* only an explicit DISCONNECT tears down; an empty or timed-out read is a no-op */
+				if (strstr(cmd, "DISCONNECT") != NULL) {
+					(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, &pty_s, pty_path, sizeof(pty_path),
 								&was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
 				}
 				(void)!write(cfd, "OK\n", 3);
@@ -810,18 +840,28 @@ static void *aaw_thread(void *arg)
 				 * a distinct /dev/pts/N and never collides with an old deviceId entry. */
 				char new_path[128] = "";
 				int new_pty = open_raw_pty(new_path, sizeof(new_path));
+				int new_s = -1;
+				if (new_pty >= 0) {
+					new_s = open(new_path, O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
+					if (new_s < 0) {
+						cpaac_log_ext("aaw: open(%s) failed: errno=%d", new_path, errno);
+						close(new_pty);
+						new_pty = -1;
+					}
+				}
 				if (new_pty < 0) {
 					close(cfd);
 				} else {
 					if (pty_m >= 0 || rfcomm_fd >= 0 ||
 					    (syms.is_aap_est && syms.is_aap_est(aa_main) != 0)) {
 						cpaac_log_ext("aaw: new RFCOMM connection - tearing down previous AA session");
-						(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+						(void)force_teardown_aa(&syms, aa_main, &rfcomm_fd, &pty_m, &pty_s, pty_path, sizeof(pty_path),
 									&was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
 					}
 
 					rfcomm_fd = cfd;
 					pty_m = new_pty;
+					pty_s = new_s;
 					snprintf(pty_path, sizeof(pty_path), "%s", new_path);
 					was_established = 0;
 					handover_deadline_ms = 0.0;
@@ -841,8 +881,10 @@ static void *aaw_thread(void *arg)
 						cpaac_log_ext("aaw: " AAW_ENV_FILE " missing ssid/psk after wait - rejecting connection");
 						close(rfcomm_fd);
 						close(pty_m);
+						close(pty_s);
 						rfcomm_fd = -1;
 						pty_m = -1;
+						pty_s = -1;
 						pty_path[0] = '\0';
 						continue;
 					}
@@ -897,7 +939,7 @@ static void *aaw_thread(void *arg)
 		if (pr > 0 && idx_pty >= 0 && (pfds[idx_pty].revents & POLLOUT)) {
 			if (flush_buf(pty_m, &bt_to_pty) < 0) {
 				cpaac_log_ext("aaw: pty write error (errno=%d) - resetting PTY", errno);
-				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, &pty_s, pty_path, sizeof(pty_path),
 					     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
 				continue;
 			}
@@ -913,7 +955,7 @@ static void *aaw_thread(void *arg)
 					log_wpp_frame("bt->pty", bt_to_pty.data, bt_to_pty.len);
 					if (pty_m >= 0 && flush_buf(pty_m, &bt_to_pty) < 0) {
 						cpaac_log_ext("aaw: pty write error (errno=%d) - resetting PTY", errno);
-						teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+						teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, &pty_s, pty_path, sizeof(pty_path),
 							     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
 						continue;
 					}
@@ -972,12 +1014,12 @@ static void *aaw_thread(void *arg)
 				cpaac_log_ext("aaw: wireless Android Auto session ESTABLISHED (:5288)");
 			} else if (!est && was_established) {
 				cpaac_log_ext("aaw: wireless Android Auto session ENDED - resetting PTY");
-				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, &pty_s, pty_path, sizeof(pty_path),
 					     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
 			} else if (!est && rfcomm_fd < 0 && handover_deadline_ms > 0.0 &&
 				   aaw_mono_ms() > handover_deadline_ms) {
 				cpaac_log_ext("aaw: TCP :5288 handover timed out (45 s) - resetting PTY");
-				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, pty_path, sizeof(pty_path),
+				teardown_pty(&syms, aa_main, &rfcomm_fd, &pty_m, &pty_s, pty_path, sizeof(pty_path),
 					     &was_established, &handover_deadline_ms, &pty_to_bt, &bt_to_pty);
 			}
 		}

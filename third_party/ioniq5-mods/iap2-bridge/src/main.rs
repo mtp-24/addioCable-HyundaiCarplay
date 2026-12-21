@@ -629,6 +629,9 @@ struct ProjDial {
     cp_uuid: String,
     aa_uuid: String,
     cache: Arc<std::sync::Mutex<aa::PhoneCache>>,
+    /// cache file writes, in order: (latest generation queued, generation written)
+    cache_gen: Arc<std::sync::atomic::AtomicU64>,
+    cache_written: Arc<std::sync::Mutex<u64>>,
     last_out: Arc<std::sync::Mutex<Option<(aa::SppProto, Option<String>, Instant)>>>,
 }
 
@@ -644,15 +647,39 @@ impl ProjDial {
         self.cache.lock().ok().and_then(|c| c.get(mac))
     }
 
+    /// Remember `mac`'s protocol. Called from the loop: the file write runs in a blocking task,
+    /// after the lock is released; an older snapshot never overwrites a newer one.
     fn record(&self, mac: &str, proto: aa::SppProto) {
-        if let Ok(mut c) = self.cache.lock() {
-            c.record(mac, proto);
-        }
+        let snap = match self.cache.lock() {
+            Ok(mut c) => c.record_deferred(mac, proto),
+            Err(_) => None,
+        };
+        let Some(snap) = snap else { return };
+        let seq = self.cache_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let written = self.cache_written.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(mut w) = written.lock() else { return };
+            if *w < seq {
+                snap.write();
+                *w = seq;
+            }
+        });
     }
 
+    /// A car-side dial of `proto` is in flight (cleared again by [`Self::clear_outbound`] if it
+    /// fails), so a channel the phone opens meanwhile is taken as `proto`.
     fn note_outbound(&self, proto: aa::SppProto, mac: Option<String>) {
         if let Ok(mut g) = self.last_out.lock() {
             *g = Some((proto, mac, Instant::now()));
+        }
+    }
+
+    /// The dial of `proto` did not link: forget it, so the next inbound channel is not taken as it.
+    fn clear_outbound(&self, proto: aa::SppProto) {
+        if let Ok(mut g) = self.last_out.lock() {
+            if g.as_ref().is_some_and(|(p, _, _)| *p == proto) {
+                *g = None;
+            }
         }
     }
 
@@ -733,8 +760,11 @@ async fn dial_locked(ctx: &SppCtx, pd: &ProjDial, d: &vbtd::Obj, mut stale: Opti
                 }
                 return r;
             }
-            None => return None, // skipped: the phone connected itself or a session started
-            Some(_) => {}
+            None => {
+                pd.clear_outbound(proto);
+                return None; // skipped: the phone connected itself or a session started
+            }
+            Some(_) => pd.clear_outbound(proto),
         }
         stale = None; // the first attempt may have left a port behind: look again
         last = r;
@@ -1430,6 +1460,8 @@ async fn run(c: conf::Conf) {
         } else {
             ""
         }))),
+        cache_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        cache_written: Arc::new(std::sync::Mutex::new(0)),
         last_out: Arc::new(std::sync::Mutex::new(None)),
     };
     // the log word for "the phone opened nothing": iAP2 in CarPlay mode (as before), SPP otherwise
@@ -1567,6 +1599,12 @@ async fn run(c: conf::Conf) {
     // (looked up off-loop) decide, else the fallback when the time is up
     let mut active_bt_mac: Option<String> = None;
     let mut pending_uipc_ch: Option<(u16, tokio::time::Instant)> = None;
+    // bytes of the pending channel that classified as neither protocol yet (kept for whichever
+    // session takes the link)
+    let mut pending_buf: Vec<u8> = Vec::new();
+    // Both mode: an AA session started only because a car-side AA dial was in flight; its first RX
+    // record is checked once (an iPhone opening iAP2 meanwhile goes to the iAP2 path instead)
+    let mut aa_unverified = false;
     const PENDING_MAX: Duration = Duration::from_secs(3);
     let (inspect_tx, mut inspect_rx) = mpsc::channel::<Vec<(String, Option<aa::SppProto>, Option<String>)>>(2);
     let inspect_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1763,7 +1801,7 @@ async fn run(c: conf::Conf) {
         }
         tokio::select! {
             biased;
-            Some(rec) = recq.recv() => {
+            Some(mut rec) = recq.recv() => {
                 let lag = rec.at.elapsed().as_millis();
                 if lag > 200 {
                     log!("RX queue lag {lag} ms (event {})", rec.event);
@@ -1783,6 +1821,8 @@ async fn run(c: conf::Conf) {
                             car_spp.gate.clear_settling();
                             open_since_teardown = true;
                             pending_uipc_ch = None;
+                            pending_buf.clear();
+                            aa_unverified = false;
                             // which protocol the new link speaks: fixed by the mode, else (Both) a
                             // car-side dial of the last 8 s; unknown = decided by its first bytes or
                             // its SerialPort's UUIDs (looked up off-loop)
@@ -1806,6 +1846,7 @@ async fn run(c: conf::Conf) {
                                 }
                                 aid += 1;
                                 state("aa_wpp_start");
+                                aa_unverified = c.mode == conf::WirelessMode::Both;
                                 aa_sess = Some(aa::Session::spawn(aid, rec.layer_specific, c.aa_sock.clone(),
                                                                   c.tx_fifo.clone(), aa_end_tx.clone()));
                             } else if proto.is_none() {
@@ -1876,22 +1917,44 @@ async fn run(c: conf::Conf) {
                     continue;
                 }
                 // Android Auto: the WPP session's channel goes to it (logged there, without payload)
+                let mut reclassified = false;
                 if let Some(a) = aa_sess.as_ref() {
                     if rec.layer_specific == a.uipc_ch {
-                        a.send_rx(rec.data);
-                        continue;
+                        let unverified = std::mem::take(&mut aa_unverified);
+                        if aa_first_record_is_iap2(unverified, c.mode, &rec.data) {
+                            // the dial in flight was AA, but this phone speaks iAP2
+                            log!("AA session #{} on channel {}: the first bytes are iAP2 - handing the link to CarPlay",
+                                 a.aid, a.uipc_ch);
+                            if let Some(old) = aa_sess.take() {
+                                old.close();
+                            }
+                            note_phone(active_bt_mac.clone(), aa::SppProto::CarPlay);
+                            reclassified = true;
+                        } else {
+                            a.send_rx(rec.data);
+                            continue;
+                        }
                     }
                 }
                 // Both mode: the first bytes of a link of unknown protocol decide it
                 if let Some((pch, _)) = pending_uipc_ch {
                     if rec.layer_specific == pch {
-                        let proto = aa::classify_bytes(&rec.data);
-                        log!("Both mode: first bytes on channel {pch} -> {proto:?}");
+                        pending_buf.extend_from_slice(&rec.data);
+                        let proto = aa::classify_bytes(&pending_buf);
+                        log!("Both mode: first bytes on channel {pch} ({} B) -> {proto:?}", pending_buf.len());
+                        let Some(p) = proto else {
+                            // neither yet: the link stays pending (the SerialPort lookup or the
+                            // deadline decides); its bytes wait for the session that takes it
+                            if pending_buf.len() > PENDING_BUF_MAX {
+                                let n = pending_buf.len() - PENDING_BUF_MAX;
+                                pending_buf.drain(..n);
+                            }
+                            continue;
+                        };
                         pending_uipc_ch = None;
-                        if let Some(p) = proto {
-                            note_phone(active_bt_mac.clone(), p);
-                        }
-                        if proto == Some(aa::SppProto::AndroidAuto) {
+                        rec.data = std::mem::take(&mut pending_buf);
+                        note_phone(active_bt_mac.clone(), p);
+                        if p == aa::SppProto::AndroidAuto {
                             if let Some(mut old) = session.take() {
                                 let _ = old.wr.shutdown().await;
                             }
@@ -1902,16 +1965,17 @@ async fn run(c: conf::Conf) {
                             aa_sess = Some(a);
                             continue;
                         }
-                        // iAP2 (or unrecognisable): the iAP2 path below takes the link; a session of
-                        // the old link gives way
-                        if session.as_ref().is_some_and(|s| s.ch.is_some() || s.gated) {
-                            if let Some(mut old) = session.take() {
-                                log!("new connection while session #{} runs - closing it", old.sid);
-                                let _ = old.wr.shutdown().await;
-                            }
-                        }
-                        fresh_conn = true;
+                        reclassified = true;
                     }
+                }
+                if reclassified {
+                    // iAP2: the iAP2 path below takes the link (a new session, sid + 1); a session
+                    // of the old link gives way
+                    if let Some(mut old) = session.take() {
+                        log!("new iAP2 connection while session #{} runs - closing it", old.sid);
+                        let _ = old.wr.shutdown().await;
+                    }
+                    fresh_conn = true;
                 }
                 if !c.mode.has_carplay() {
                     // Android Auto only: every link is a WPP session
@@ -2108,6 +2172,7 @@ async fn run(c: conf::Conf) {
                             }
                             (conf::WirelessMode::Both, Some(ch)) => {
                                 pending_uipc_ch = Some((ch, tokio::time::Instant::now() + PENDING_MAX));
+                                pending_buf.clear();
                                 spawn_inspect(known_ports.clone());
                             }
                             _ => {
@@ -2199,6 +2264,7 @@ async fn run(c: conf::Conf) {
                     continue; // an older session, already replaced
                 }
                 aa_sess = None;
+                aa_unverified = false;
                 log!("AA WPP session #{} ended (handover_sent={})", end.aid, end.handover_sent);
                 if end.handover_sent {
                     note_phone(active_bt_mac.clone(), aa::SppProto::AndroidAuto);
@@ -2217,10 +2283,14 @@ async fn run(c: conf::Conf) {
                 if let Some((pch, _)) = pending_uipc_ch.take() {
                     let chosen = if c.mode.has_carplay() && have_receiver { aa::SppProto::CarPlay } else { aa::SppProto::AndroidAuto };
                     log!("Both mode: protocol of channel {pch} still unknown after {} s - starting {chosen:?}", PENDING_MAX.as_secs());
+                    let held = std::mem::take(&mut pending_buf);
                     match chosen {
                         aa::SppProto::CarPlay => {
                             if let Some(mut old) = session.take() {
                                 let _ = old.wr.shutdown().await;
+                            }
+                            if !held.is_empty() {
+                                log!("Both mode: {} unclassified byte(s) of channel {pch} dropped", held.len());
                             }
                             sid += 1;
                             session = Some(start(&format!("fallback on channel {pch}"), &cp, sid, false));
@@ -2231,7 +2301,11 @@ async fn run(c: conf::Conf) {
                             }
                             aid += 1;
                             state("aa_wpp_start");
-                            aa_sess = Some(aa::Session::spawn(aid, pch, c.aa_sock.clone(), c.tx_fifo.clone(), aa_end_tx.clone()));
+                            let a = aa::Session::spawn(aid, pch, c.aa_sock.clone(), c.tx_fifo.clone(), aa_end_tx.clone());
+                            if !held.is_empty() {
+                                a.send_rx(held);
+                            }
+                            aa_sess = Some(a);
                         }
                     }
                 }
@@ -2259,15 +2333,23 @@ async fn run(c: conf::Conf) {
                     if let Some(mut old) = session.take() {
                         let _ = old.wr.shutdown().await;
                     }
+                    let held = std::mem::take(&mut pending_buf);
                     match p {
                         aa::SppProto::CarPlay => {
+                            if !held.is_empty() {
+                                log!("Both mode: {} unclassified byte(s) of channel {pch} dropped", held.len());
+                            }
                             sid += 1;
                             session = Some(start(&format!("classified iAP2 on channel {pch}"), &cp, sid, false));
                         }
                         aa::SppProto::AndroidAuto => {
                             aid += 1;
                             state("aa_wpp_start");
-                            aa_sess = Some(aa::Session::spawn(aid, pch, c.aa_sock.clone(), c.tx_fifo.clone(), aa_end_tx.clone()));
+                            let a = aa::Session::spawn(aid, pch, c.aa_sock.clone(), c.tx_fifo.clone(), aa_end_tx.clone());
+                            if !held.is_empty() {
+                                a.send_rx(held);
+                            }
+                            aa_sess = Some(a);
                         }
                     }
                 }
@@ -2463,9 +2545,6 @@ async fn run(c: conf::Conf) {
                     log!("switch: closing AA WPP session #{} before switching to {}", old.aid, d.path);
                     old.close();
                 }
-                if c.mode.has_aa() {
-                    aa_was_active = false;
-                }
                 np.reset();
                 resyncs = 0;
                 dropped_idle = 0;
@@ -2509,8 +2588,9 @@ async fn run(c: conf::Conf) {
                                 let r = vbtd::call_i32_timeout(&ctx.conn, &d, "Connect", &(), Duration::from_secs(6)).await;
                                 log!("switch: Connect({}) -> {r:?}", d.path);
                             }
+                            // up to 5 s, one attribute call + one tree walk every 500 ms
                             let mut connected = false;
-                            for _ in 0..20 {
+                            for _ in 0..10 {
                                 if vbtd::attr_bool_timed(&ctx.conn, &d, "getConnectedAttribute").await == Ok(Some(true)) {
                                     connected = true;
                                     break;
@@ -2519,7 +2599,7 @@ async fn run(c: conf::Conf) {
                                     opened = true;
                                     break;
                                 }
-                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                tokio::time::sleep(Duration::from_millis(500)).await;
                             }
                             log!("switch: {} Bluetooth wait done (connected={connected}, inbound={opened})", d.path);
                         }
@@ -2676,6 +2756,14 @@ const TUNNEL_END_COOLDOWN_SECS: u64 = 5;
 const HANDOVER_WAIT_SECS: u64 = 15;
 /// after a UI switch: how long only the chosen phone gets car-side reconnects
 const BT_PREFERRED_SECS: u64 = 30;
+/// Both mode: unclassified bytes kept for a pending channel
+const PENDING_BUF_MAX: usize = 4096;
+
+/// Both mode: an AA session started because an AA dial was in flight (`unverified`) gets its first
+/// RX record checked once; iAP2 bytes there mean the phone opened CarPlay meanwhile.
+fn aa_first_record_is_iap2(unverified: bool, mode: conf::WirelessMode, data: &[u8]) -> bool {
+    unverified && mode.has_carplay() && aa::classify_bytes(data) == Some(aa::SppProto::CarPlay)
+}
 /// after one car-side ConnectSPP path fires, how long the other paths hold off
 const CAR_CONNECT_HOLDOFF_SECS: u64 = 15;
 const BT_RETRY_MAX: u8 = 3;
@@ -3003,6 +3091,24 @@ mod tests {
             iface: "com.lge.car.vbt.Device".to_string(),
             methods: vec!["ConnectSPP".to_string(), "getConnectedAttribute".to_string()],
         }
+    }
+
+    #[test]
+    fn aa_first_record_checked_only_while_unverified_in_both_mode() {
+        use conf::WirelessMode::{AndroidAuto, Both, CarPlay};
+        let iap2 = [0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10];
+        let wpp = [0x00, 0x02, 0x00, 0x01, 0xAB, 0xCD]; // 2-byte payload, WifiStartRequest
+        // an iPhone opening iAP2 while an AA dial was in flight: handed to CarPlay
+        assert!(aa_first_record_is_iap2(true, Both, &iap2));
+        // a real AA phone, or bytes of neither kind: the AA session keeps them
+        assert!(!aa_first_record_is_iap2(true, Both, &wpp));
+        assert!(!aa_first_record_is_iap2(true, Both, &[0x12, 0x34]));
+        // checked once only (later records go to the AA session whatever they look like)
+        assert!(!aa_first_record_is_iap2(false, Both, &iap2));
+        // Android Auto only mode has no CarPlay to hand to
+        assert!(!aa_first_record_is_iap2(true, AndroidAuto, &iap2));
+        // (CarPlay mode never starts an AA session; the check would still say iAP2)
+        assert!(aa_first_record_is_iap2(true, CarPlay, &iap2));
     }
 
     #[test]

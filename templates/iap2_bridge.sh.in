@@ -78,6 +78,7 @@ pidfile_pat(){
     apkeeper|chanmon|dltkeeper|bootrun|crashwatch) echo "*iap2_bridge*.sh $1*" ;;
     dhcpd|sniff) echo "*iap2bt $1 *" ;;
     flightwatch) echo "*flight_watch*" ;;
+    aaenv) echo "*iap2_bridge*" ;;   # a subshell of this script (aa_env_defer): no own cmdline
     wpa5) echo "*wpa_supplicant*" ;;
     *) echo "-no-match-" ;;
   esac
@@ -239,7 +240,7 @@ patch_vbtd(){
 make_fifo(){
   mkdir -p "$R"; rm -f "$R/rx" "$R/tx" "$R/txlock"     # txlock: one TX thread per vbtd start
   for f in rx tx; do mkfifo "$R/$f" 2>/dev/null || mknod "$R/$f" p 2>/dev/null; done
-  : > "$R/state"; chmod 777 "$R"; chmod 666 "$R/rx" "$R/tx" "$R/state"
+  : > "$R/state"; chmod 1777 "$R"; chmod 666 "$R/rx" "$R/tx" "$R/state"
   chsmack -a '*' "$R" "$R/rx" "$R/tx" "$R/state" 2>/dev/null
   [ -p "$R/rx" ] && [ -p "$R/tx" ] && L "FIFOs $R/rx + $R/tx ready" || L "FIFO creation FAILED"
   # iAP2 inside the CarPlay session (libcpaac.so <-> iap2bt, src/tunnel.rs); stick iap2_notunnel = off
@@ -762,7 +763,7 @@ ensure_ll6(){
 }
 
 ap_down(){
-  stop_pidfiles bootrun dhcpd apkeeper dltkeeper sniff chanmon flightwatch
+  stop_pidfiles bootrun dhcpd apkeeper dltkeeper sniff chanmon flightwatch aaenv
   # the AP stays (it is the owner's access path); supplicantmanager may run again
   systemctl unmask --runtime supplicantmanager.service supplicantmanager.path >/dev/null 2>&1
   fw_down
@@ -839,32 +840,73 @@ wireless_mode(){
 }
 stage_mode(){
   WMODE=$(wireless_mode)
-  mkdir -p "$R" 2>/dev/null
+  mkdir -p "$R" 2>/dev/null; chmod 1777 "$R" 2>/dev/null
   printf '%s\n' "$WMODE" > "$R/mode"
   chmod 644 "$R/mode" 2>/dev/null
   chsmack -a '*' "$R/mode" 2>/dev/null
+  run_dir_sweep
+}
+# $R is sticky (1777): AppProjection (libcpaac / aawireless) can only unlink or rename over files it
+# owns. The ones it re-creates at start (its sockets, aa.ready / aa.active, cpaac.pk) go here when a
+# different owner left them (e.g. a root-run test, or an AppProjection uid change) - only while
+# AppProjection is not running, or when its uid is known and differs.
+run_dir_sweep(){
+  _sap=$(pidof AppProjection 2>/dev/null | awk '{print $1}'); _su=""
+  [ -n "$_sap" ] && _su=$(awk '/^Uid:/{print $2}' "/proc/$_sap/status" 2>/dev/null)
+  for _sf in aa_spp.sock aa_ctrl.sock cp_ctrl.sock aa.ready aa.active cpaac.pk cpaac.pk.tmp; do
+    [ -e "$R/$_sf" ] || [ -S "$R/$_sf" ] || continue
+    if [ -z "$_sap" ]; then
+      _so=$(stat -c %u "$R/$_sf" 2>/dev/null); _cu=$(cat "$OM/iap2/ap_uid" 2>/dev/null)
+      case "$_cu" in ''|*[!0-9]*) continue ;; esac   # owner of the next AppProjection not known: leave
+      [ "$_so" = "$_cu" ] || { rm -f "$R/$_sf"; L "run dir: stale $_sf (owner ${_so:-?}, AppProjection uid $_cu) removed"; }
+    elif [ -n "$_su" ] && [ "$(stat -c %u "$R/$_sf" 2>/dev/null)" != "$_su" ]; then
+      rm -f "$R/$_sf"; L "run dir: $_sf not owned by AppProjection (uid $_su) - removed"
+    fi
+  done
 }
 # /run/iap2bt/aa.env: what libcpaac's Android Auto controller (inside AppProjection) hands the phone
 # over WPP. Written only in aa/both mode - in carplay mode it is removed, so no extra copy of the
-# passphrase lies around. Mode 600 when AppProjection runs as root (uid remembered in
-# $OM/iap2/ap_uid for boots where it has not started yet), else 644 so it can read the file.
-aa_env_mode(){
+# passphrase lies around. Always mode 600, owned by AppProjection's uid (read from /proc, remembered
+# in $OM/iap2/ap_uid for boots where it has not started yet). With that uid unknown (first boot,
+# AppProjection not up yet) the file is not written: a background wait writes it once AppProjection
+# runs (ap_finish / an AP restart also rewrite it).
+aa_env_uid(){
   _ap=$(pidof AppProjection 2>/dev/null | awk '{print $1}'); _au=""
   [ -n "$_ap" ] && _au=$(awk '/^Uid:/{print $2}' "/proc/$_ap/status" 2>/dev/null)
-  case "$_au" in ''|*[!0-9]*) _au=""; read -r _au 2>/dev/null < "$OM/iap2/ap_uid" ;;
+  case "$_au" in ''|*[!0-9]*) _au=""; read -r _au 2>/dev/null < "$OM/iap2/ap_uid"
+      case "$_au" in ''|*[!0-9]*) _au="" ;; esac ;;
     *) [ "$_au" = "$(cat "$OM/iap2/ap_uid" 2>/dev/null)" ] || echo "$_au" > "$OM/iap2/ap_uid" 2>/dev/null ;; esac
-  [ "$_au" = 0 ] && echo 600 || echo 644
+  echo "$_au"
 }
-aa_env_put(){   # aa_env_put <ssid> <psk> <bssid> <freq>
+aa_env_put(){   # aa_env_put <ssid> <psk> <bssid> <freq>; rc 2 = deferred (AppProjection uid unknown)
   if [ "$(wireless_mode)" = carplay ]; then rm -f "$R/aa.env" "$R/aa.env.tmp"; return 1; fi
   mkdir -p "$R" 2>/dev/null
-  _aem=$(aa_env_mode)
-  if ( umask 077; printf 'ssid=%s\npsk=%s\nbssid=%s\nip=10.42.0.1\nport=5288\nfreq=%s\n' "$1" "$2" "$3" "$4" > "$R/aa.env.tmp" ); then
-    chmod "$_aem" "$R/aa.env.tmp" 2>/dev/null
+  _aeu=$(aa_env_uid)
+  if [ -z "$_aeu" ]; then
+    aa_env_defer "$@"; return 2
+  fi
+  if ( umask 077; printf 'ssid=%s\npsk=%s\nbssid=%s\nip=10.42.0.1\nport=5288\nfreq=%s\n' "$1" "$2" "$3" "$4" > "$R/aa.env.tmp" ) &&
+     chown "$_aeu" "$R/aa.env.tmp" 2>/dev/null && chmod 600 "$R/aa.env.tmp"; then
     chsmack -a '*' "$R/aa.env.tmp" 2>/dev/null
-    mv -f "$R/aa.env.tmp" "$R/aa.env" 2>/dev/null && return 0
+    mv -f "$R/aa.env.tmp" "$R/aa.env" 2>/dev/null && { _aem="600, uid $_aeu"; return 0; }
   fi
   rm -f "$R/aa.env.tmp"; return 1
+}
+# wait (in the background, up to AA_ENV_WAIT s) for AppProjection, then write aa.env; one waiter
+AA_ENV_WAIT=120
+aa_env_defer(){
+  stop_pidfiles aaenv   # newer values win
+  L "AA env: AppProjection uid not known yet - aa.env written once it runs"
+  ( _i=0
+    while [ "$_i" -lt "$AA_ENV_WAIT" ]; do
+      sleep 1; _i=$((_i + 1))
+      pidof AppProjection > /dev/null 2>&1 || continue
+      [ -n "$(aa_env_uid)" ] || continue
+      aa_env_put "$@" && L "AA env staged after AppProjection started (${_i} s)"
+      break
+    done
+    rm -f "$R/aaenv.pid" ) < /dev/null > /dev/null 2>&1 &
+  echo $! > "$R/aaenv.pid"
 }
 write_aa_env(){
   [ "$(wireless_mode)" = carplay ] && { rm -f "$R/aa.env"; return 0; }
@@ -1184,7 +1226,7 @@ hudshim_early(){
     L "hudshim early: sha check failed (libdlt ${s1:-none}, copy ${s2:-none}, shim ${s3:-none}) - left stock"
     return 0
   fi
-  mkdir -p "$R"; chmod 777 "$R"; chsmack -a '*' "$R" 2>/dev/null
+  mkdir -p "$R"; chmod 1777 "$R"; chsmack -a '*' "$R" 2>/dev/null
   rm -f "$R/hudshim.off"; : >> "$HUDSHIMLOG"; chmod 666 "$HUDSHIMLOG"; chsmack -a '*' "$HUDSHIMLOG" 2>/dev/null
   # micommanager must be able to map both files whatever an update or a manual copy left behind
   chmod 755 "$HUDSHIM_REAL" "$MM/libhudshim.so" 2>/dev/null
@@ -1745,7 +1787,7 @@ append_extra_boot(){
 # from wired-only to the OEM "via an approved USB cable or wirelessly" translations (all 26 languages).
 POPUP_XML=/app/share/SystemPopup/popup/noti_popup.xml
 # opt-out for both HMI rewrites below: $OM/iap2/noui (persistent; the only one `boot` can see, since no
-# USB is mounted that early) or iap2_noui on a stick (only when `boot` sees a mounted stick; `on` never binds them)
+# USB is mounted that early) or iap2_noui on a stick (seen by `on`, and by `boot` only when a stick is already mounted)
 ui_off_reason(){
   [ -f "$OM/iap2/noui" ] && { echo "$OM/iap2/noui"; return 0; }
   for m in $(usb_mounts); do [ -f "$m/iap2_noui" ] && { echo "$m/iap2_noui"; return 0; }; done
@@ -2196,7 +2238,7 @@ wired)   # wired-CarPlay baseline: the shim only logs (kill switch set once it i
   # Run it, then plug the phone in by USB: the session SETUPs / audio streams of a session whose
   # audio works on this car land in iap2-cpaac.log and iap2-dlt-live.log. `off` (or a reboot) undoes it.
   : > "$LOG"; L "==== wired baseline: shim log-only + DLT collector ===="; smack_state
-  mkdir -p "$R"; chmod 777 "$R"; chsmack -a '*' "$R" 2>/dev/null
+  mkdir -p "$R"; chmod 1777 "$R"; chsmack -a '*' "$R" 2>/dev/null
   if audio_up; then
     : > "$R/cpaac.off"; chmod 644 "$R/cpaac.off"
     L "shim loaded in LOG-ONLY mode ($R/cpaac.off): nothing added or changed, every SETUP / session command logged"
@@ -2211,7 +2253,7 @@ wired)   # wired-CarPlay baseline: the shim only logs (kill switch set once it i
   ;;
 audio|audio_off)   # only the media audio fix: audio = install/refresh, audio_off = back to stock
   : > "$LOG"; L "==== media audio fix: $MODE ===="; smack_state
-  mkdir -p "$R"; chmod 777 "$R"; chsmack -a '*' "$R" 2>/dev/null
+  mkdir -p "$R"; chmod 1777 "$R"; chsmack -a '*' "$R" 2>/dev/null
   if [ "$MODE" = audio ]; then audio_up; else audio_down; fi
   audio_summary
   ;;
@@ -2455,7 +2497,7 @@ on)
   # a clean, stock starting point
   stop_pidfiles bootrun apkeeper crashwatch; rm -f "$R/crashwatch.pid"
   for p in $(pgrep -f 'iap2_bridge.sh apkeeper' 2>/dev/null); do [ "$p" = "$$" ] || kill "$p" 2>/dev/null; done; rm -f "$R/bootrun.pid"
-  stop_bridge; stop_pidfiles dhcpd dltkeeper sniff chanmon flightwatch; unbind_vbtd
+  stop_bridge; stop_pidfiles dhcpd dltkeeper sniff chanmon flightwatch aaenv; unbind_vbtd
   rm -f "$R/vbtd.crashloop" "$R/crashwatch.p1"   # a fresh start: an earlier boot's crash-loop flag no longer applies
   # om_carplay's `off` restarts AppProjection (the receiver), so only run it if its binds are live
   if [ -x "$OM/om_carplay.sh" ] && grep -qE ' /app/bin/(iAP2Service-2.0|BluetoothHMI|AppProjection) ' /proc/mounts; then
@@ -2477,7 +2519,7 @@ on)
   audio_up && AUDIO_OK=1 || AUDIO_OK=0   # first: it restarts AppProjection (the receiver), before anything waits on port 7000
   hudshim_up
   if ui_off; then L "HMI binds (popup text, phone-list CarPlay button): off ($(ui_off_reason))"
-  else popup_bind; bt_ui_bind; fi
+  else popup_bind; bt_ui_unbind; bt_ui_bind; fi   # re-bind: the button icon follows a changed mode
   patch_vbtd || { L "vbtd patch step failed - nothing else started"; finish FAILED "vbtd patch step failed - see iap2-bridge-on.log"; }
   restart_vbtd; smack_state
   ap_up

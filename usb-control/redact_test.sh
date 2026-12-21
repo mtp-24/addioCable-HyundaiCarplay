@@ -63,6 +63,18 @@ printf 'psk=unquoted#Hash99 # a comment\n' > "$T/stick/iap2_ap.txt"
 got=$(usb_root="$T/stick" redact_secrets | grep -c '^unquoted#Hash99$')
 [ "$got" = 1 ] && ok "secrets: unquoted value keeps #, a ' # comment' is dropped" || bad "secrets: unquoted # value wrong"
 
+# the Android Auto hand-off file (/run/iap2bt/aa.env): its psk= is collected. Needs a writable
+# /run (the busybox container as root); elsewhere only the path is checked.
+grep -q '/run/iap2bt/aa.env' "$T/a" && ok "secrets: /run/iap2bt/aa.env is read" || bad "secrets: aa.env not in redact_secrets"
+if [ ! -e /run/iap2bt ] && mkdir -p /run/iap2bt 2>/dev/null; then
+	printf 'ssid=Car\npsk=AAenvSecret-77\nbssid=02:00:00:00:00:01\n' > /run/iap2bt/aa.env
+	got=$(usb_root="$T/stick" redact_secrets | grep -c '^AAenvSecret-77$')
+	rm -rf /run/iap2bt
+	[ "$got" = 1 ] && ok "secrets: aa.env psk collected" || bad "secrets: aa.env psk not collected"
+else
+	echo "SKIP  aa.env value check (/run/iap2bt exists or /run not writable)"
+fi
+
 # redact_tree: text rewritten, binaries skipped, clean files keep their bytes
 mkdir -p "$T/tree/sub"
 printf 'x psk=abc\n' > "$T/tree/sub/a.log"

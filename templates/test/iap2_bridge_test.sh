@@ -1258,7 +1258,7 @@ if [ -f "$PAY" ]; then
 else echo "SKIP  payload menu-off (not found at $PAY)"; fi
 
 # ---------------------------------------------------------------- wireless mode / aa.env / VHT (upstream 870e415, merged)
-need usb_mounts wireless_mode no_vht_wanted aa_env_mode aa_env_put
+need usb_mounts wireless_mode no_vht_wanted aa_env_uid aa_env_put aa_env_defer stop_pidfiles pidfile_pat run_dir_sweep
 OM=$W/wmom; rm -rf "$OM"; mkdir -p "$OM/iap2"; R=$W/wmrun; rm -rf "$R"; mkdir -p "$R"
 usb_mounts(){ [ -n "${WM_STICK:-}" ] && echo "$WM_STICK"; }
 WM_STICK=""; [ "$(wireless_mode)" = carplay ] && ok "wireless_mode: nothing configured -> carplay (the Sportage behaviour stays)" || bad "default mode $(wireless_mode)"
@@ -1269,21 +1269,65 @@ echo mode=bogus > "$WM_STICK/iap2_mode.conf"; [ "$(wireless_mode)" = carplay ] &
 rm -rf "$WM_STICK"; WM_STICK=""; rm -f "$OM/iap2/mode.conf"
 [ "$(wireless_mode)" = carplay ] && ! no_vht_wanted && ok "no_vht_wanted: off unless asked" || bad "no_vht default"
 : > "$OM/iap2/no_vht"; no_vht_wanted && ok "no_vht_wanted: \$OM/iap2/no_vht opts out of VHT80" || bad "no_vht marker ignored"; rm -f "$OM/iap2/no_vht"
-# aa.env: never in carplay mode, 600 when AppProjection runs as root, the passphrase never in the log
+# aa.env: never in carplay mode; always 600, owned by AppProjection's uid; deferred while that uid is unknown
 pidof(){ return 1; }; chsmack(){ :; }
 : > "$LOG"; echo stale > "$R/aa.env"; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745; rc=$?
 [ "$rc" != 0 ] && [ ! -e "$R/aa.env" ] && ok "aa_env_put in carplay mode: no aa.env (a stale one is removed)" || bad "carplay aa.env rc=$rc"
 wireless_mode(){ echo both; }; echo 0 > "$OM/iap2/ap_uid"
-( umask 022; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745 ); [ "$(stat -c %a "$R/aa.env" 2>/dev/null)" = 600 ] && command grep -qx 'freq=5745' "$R/aa.env" && [ ! -e "$R/aa.env.tmp" ] && ok "aa_env_put in both mode, AppProjection uid 0: aa.env mode 600, no .tmp left" || bad "aa.env mode $(stat -c %a "$R/aa.env" 2>/dev/null)"
-echo 1234 > "$OM/iap2/ap_uid"; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745; [ "$(stat -c %a "$R/aa.env")" = 644 ] && ok "aa_env_put: a non-root AppProjection uid -> 644 so it can read it" || bad "aa.env non-root mode $(stat -c %a "$R/aa.env")"
+( umask 022; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745 ); [ "$(stat -c %a/%u "$R/aa.env" 2>/dev/null)" = 600/0 ] && command grep -qx 'freq=5745' "$R/aa.env" && [ ! -e "$R/aa.env.tmp" ] && ok "aa_env_put, AppProjection uid 0: aa.env 600 root, no .tmp left" || bad "aa.env $(stat -c %a/%u "$R/aa.env" 2>/dev/null)"
+echo 1234 > "$OM/iap2/ap_uid"; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745
+[ "$(stat -c %a/%u "$R/aa.env")" = 600/1234 ] && ok "aa_env_put, non-root AppProjection uid 1234: chown 1234, still 600 (never 644)" || bad "aa.env non-root $(stat -c %a/%u "$R/aa.env")"
+# the live process wins over the cached uid (and updates the cache)
+mkdir -p "$W/fproc"; pidof(){ [ "$1" = AppProjection ] && echo 4711; }
+aeu=$(extract aa_env_uid | sed -e "s#/proc/\$_ap/status#$W/fproc/status#"); eval "$aeu"; printf 'Name:\tAppProjection\nUid:\t5000\t5000\t5000\t5000\n' > "$W/fproc/status"
+[ "$(aa_env_uid)" = 5000 ] && [ "$(cat "$OM/iap2/ap_uid")" = 5000 ] && ok "aa_env_uid: the running AppProjection's uid, remembered in ap_uid" || bad "aa_env_uid live: $(aa_env_uid)/$(cat "$OM/iap2/ap_uid")"
+pidof(){ return 1; }
+rm -f "$OM/iap2/ap_uid" "$R/aa.env"; aa_env_defer(){ echo "defer $#" > "$W/aed"; }; rm -f "$W/aed"
+aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745; rc=$?
+[ "$rc" = 2 ] && [ ! -e "$R/aa.env" ] && [ "$(cat "$W/aed" 2>/dev/null)" = "defer 4" ] && ok "aa_env_put, uid unknown: no aa.env written (no 644 copy), deferred with all four values" || bad "unknown uid: rc=$rc aed=$(cat "$W/aed" 2>/dev/null) env=$([ -e "$R/aa.env" ] && echo y)"
+echo bogus > "$OM/iap2/ap_uid"; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745; [ "$?" = 2 ] && ok "aa_env_put: a non-numeric ap_uid counts as unknown" || bad "bogus ap_uid accepted"
+rm -f "$OM/iap2/ap_uid"
+# the deferred writer: waits for AppProjection, then writes once (short wait, stubbed process)
+eval "$(extract aa_env_defer)"; AA_ENV_WAIT=6; : > "$LOG"
+pidof(){ [ "$1" = AppProjection ] && [ -e "$W/ap_up" ] && echo 4711; [ -e "$W/ap_up" ]; }
+aa_env_uid(){ [ -e "$W/ap_up" ] && echo 0; }
+rm -f "$W/ap_up" "$R/aa.env"; aa_env_defer T-CarPlay not-a-real-key 02:00:00:00:00:01 5745; sleep 2
+[ ! -e "$R/aa.env" ] && ok "aa_env_defer: nothing written while AppProjection is not running" || bad "written before AppProjection"
+: > "$W/ap_up"; sleep 3
+[ "$(stat -c %a "$R/aa.env" 2>/dev/null)" = 600 ] && command grep -qx 'ssid=T-CarPlay' "$R/aa.env" && command grep -q 'AA env staged after AppProjection started' "$LOG" && ok "aa_env_defer: aa.env 600 written once AppProjection runs" || bad "deferred write: $(stat -c %a "$R/aa.env" 2>/dev/null) $(cat "$LOG")"
+sleep 1; [ ! -e "$R/aaenv.pid" ] && ok "aa_env_defer: the waiter ends and removes its pid file" || bad "aaenv.pid left"
 ! command grep -q not-a-real-key "$LOG" && ok "aa.env staging logs no passphrase" || bad "aa.env passphrase in the log"
-wireless_mode(){ echo carplay; }; unset -f pidof chsmack
+rm -f "$W/ap_up"; eval "$(extract aa_env_uid)"
+# the run dir is sticky everywhere it is (re)created
+[ "$(command grep -c 'chmod 1777 "\$R"' "$TPL")" -ge 5 ] && ! command grep -q 'chmod 777 "\$R"' "$TPL" && ok "/run/iap2bt is made 1777 (sticky) in every place, never 777" || bad "run dir modes: $(command grep -n 'chmod [0-9]* "\$R"' "$TPL")"
+# run_dir_sweep: AppProjection-side files of another owner go (AppProjection down, uid known); others stay
+pidof(){ return 1; }; : > "$LOG"
+for f in aa_ctrl.sock aa.ready cpaac.pk mode state; do : > "$R/$f"; done
+chown 4321 "$R/aa_ctrl.sock" "$R/aa.ready"; echo 4321 > "$OM/iap2/ap_uid"
+run_dir_sweep; [ -e "$R/aa_ctrl.sock" ] && [ -e "$R/aa.ready" ] && [ ! -e "$R/cpaac.pk" ] && [ -e "$R/mode" ] && [ -e "$R/state" ] && ok "run_dir_sweep: a root-owned stale cpaac.pk goes, AppProjection's own files and ours stay" || bad "sweep: $(ls "$R" | tr '\n' ' ')"
+rm -f "$OM/iap2/ap_uid"; : > "$R/cpaac.pk"; run_dir_sweep; [ -e "$R/cpaac.pk" ] && ok "run_dir_sweep: AppProjection uid unknown -> nothing removed" || bad "sweep removed without a known uid"
+wireless_mode(){ echo carplay; }; unset -f pidof chsmack aa_env_uid; no_vht_wanted(){ return 1; }
 # VHT lines in the 5 GHz configs unless no_vht
 command grep -q 'echo "p2p_go_vht=1"' "$TPL" && command grep -q 'if ! no_vht_wanted; then' "$TPL" && ok "conf_5 / ap_up_saved add p2p_go_ht40/p2p_go_vht unless no_vht" || bad "VHT lines missing"
 # the CarPlay-only worker keeps the stock socket buffers; AA modes raise them
 afb=$(awk '/^ap_finish\(\)/{p=1} p{print} p && /^}/{exit}' "$TPL")
 echo "$afb" | command grep -q 'rmem_max' && echo "$afb" | command grep -q '"$(wireless_mode)" = carplay ] ||' && ok "ap_finish raises rmem/wmem only outside carplay mode" || bad "ap_finish buffers: $(echo "$afb" | command grep -n mem_max)"
 OM=$W/om
+
+# ---------------------------------------------------------------- payload deploy: the wireless mode marker
+PAY=$(dirname "$TPL")/../usb-control/payload.sh
+mb=$(awk '/^\t_wmode=""$/{p=1} p{print} p && /^\t# no mode marker:/{exit}' "$PAY" | sed -e "s#/rw_data/om#$W/pm/om#g")
+if [ -n "$mb" ]; then
+  run_mb(){ rm -rf "$W/pm"; mkdir -p "$W/pm/om/iap2" "$W/pm/usb"; for m in "$@"; do : > "$W/pm/usb/$m"; done
+    ( usb_root=$W/pm/usb; log(){ echo "$*" >> "$W/pm/log"; }; open_smack(){ :; }; eval "$mb" ) > /dev/null 2>&1; }
+  run_mb; [ ! -e "$W/pm/om/iap2/mode.conf" ] && ok "payload deploy without a mode marker writes no mode.conf (= carplay)" || bad "no marker wrote: $(cat "$W/pm/om/iap2/mode.conf")"
+  rm -rf "$W/pm"; mkdir -p "$W/pm/om/iap2" "$W/pm/usb"; echo mode=aa > "$W/pm/om/iap2/mode.conf"
+  ( usb_root=$W/pm/usb; log(){ :; }; open_smack(){ :; }; eval "$mb" ) > /dev/null 2>&1
+  [ "$(cat "$W/pm/om/iap2/mode.conf")" = mode=aa ] && ok "payload deploy without a marker keeps a saved mode.conf" || bad "saved mode changed"
+  run_mb mode-both; [ "$(cat "$W/pm/om/iap2/mode.conf")" = mode=both ] && [ -e "$W/pm/usb/mode-both.done" ] && ok "payload deploy + mode-both: mode=both, marker done" || bad "mode-both: $(cat "$W/pm/om/iap2/mode.conf" 2>&1)"
+  ! command grep -q "mode=both' > /rw_data/om/iap2/mode.conf\|defaulted to both" "$PAY" && ok "payload.sh has no 'both' default left" || bad "payload still defaults to both"
+else bad "payload mode block not found"; fi
+command grep -q '/run/iap2bt/aa.env' "$PAY" && ok "redact_secrets reads /run/iap2bt/aa.env" || bad "aa.env not in redact_secrets"
 
 echo; [ "$fail" -eq 0 ] && echo "ALL PASS" || echo "SOME TESTS FAILED"
 exit "$fail"

@@ -104,7 +104,7 @@ kill_pidfile() {
 # The real secrets, one per line (>= 8 chars, quotes stripped, $references skipped) -> stdout.
 redact_secrets() {
 	{
-		for _f in /rw_data/om/iap2/*.conf /rw_data/om/iap2/b/*.conf /run/iap2bt/*.conf /run/iap2bt/*wpa_ap.conf \
+		for _f in /rw_data/om/iap2/*.conf /rw_data/om/iap2/b/*.conf /run/iap2bt/*.conf /run/iap2bt/*wpa_ap.conf /run/iap2bt/aa.env \
 		          /etc/wpa_supplicant/*.conf /rw_data/om/iap2/iap2_ap.txt "${usb_root:-${USB:-/nonexistent}}/iap2_ap.txt" /media/usb*/iap2_ap.txt /media/usb/*/iap2_ap.txt; do
 			[ -f "$_f" ] || continue
 			sed -n -e 's/^[[:space:]]*passphrase[[:space:]]*=//p' -e 's/^[[:space:]]*psk[[:space:]]*=//p' \
@@ -738,11 +738,8 @@ if [ -f "$usb_root/deploy" ] && [ -d "$usb_root/iap2" ]; then
 			[ -f "$usb_root/$_mm" ] && mv "$usb_root/$_mm" "$usb_root/$_mm.done" 2>/dev/null
 		done
 		log "deploy: wireless mode set to $_wmode"
-	elif [ ! -f /rw_data/om/iap2/mode.conf ]; then
-		printf 'mode=both\n' > /rw_data/om/iap2/mode.conf
-		open_smack /rw_data/om/iap2/mode.conf
-		log "deploy: wireless mode defaulted to both"
 	fi
+	# no mode marker: the saved mode.conf (if any) stays; no mode.conf at all = carplay
 	if [ -f "$usb_root/iap2/om-iap2-boot.service" ]; then
 		if ! rw_root; then
 			log "deploy: warning - mount -o remount,rw / failed"

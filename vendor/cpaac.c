@@ -1179,6 +1179,9 @@ typedef int32_t (*OpenFn)(const uint8_t *key, const uint8_t *nonce, const void *
 struct ds { int lfd; unsigned gen; uint8_t key[32]; };
 static volatile unsigned g_ds_gen;
 static int g_ds_cfd = -1;
+/* g_ds_cfd under g_ds_mu: teardown shuts it down only while ds_thread has not closed it yet, so a
+ * shutdown() can never hit a reused fd number */
+static pthread_mutex_t g_ds_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long g_ds_in;
 
 static void ds_packages(unsigned char *plain, size_t *have)
@@ -1232,7 +1235,9 @@ static void *ds_thread(void *arg)
 		(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
 		(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
 		(void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
-		__atomic_store_n(&g_ds_cfd, cfd, __ATOMIC_RELEASE);
+		pthread_mutex_lock(&g_ds_mu);
+		g_ds_cfd = cfd;
+		pthread_mutex_unlock(&g_ds_mu);
 		L("iAP data stream: phone connected");
 		size_t have = 0, phave = 0;
 		uint64_t ctr = 0;
@@ -1272,10 +1277,9 @@ static void *ds_thread(void *arg)
 			have -= off;
 			ds_packages(plain, &phave);
 		}
-		{
-			int expected = cfd;
-			__atomic_compare_exchange_n(&g_ds_cfd, &expected, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-		}
+		pthread_mutex_lock(&g_ds_mu);
+		if (g_ds_cfd == cfd) g_ds_cfd = -1;
+		pthread_mutex_unlock(&g_ds_mu);
 		close(cfd);
 		L("iAP data stream: connection closed (%llu frames)%s", (unsigned long long)ctr,
 		  superseded ? " - superseded by a newer SETUP" : "");
@@ -3120,7 +3124,8 @@ static void *cp_ctrl_thread(void *arg)
 			ssize_t r = read(cfd, cmd, sizeof cmd - 1);
 			if (r > 0) cmd[r] = '\0';
 		}
-		if (strstr(cmd, "DISCONNECT") != NULL || cmd[0] == '\0') {
+		/* only an explicit DISCONNECT ends the session; an empty or timed-out read is a no-op */
+		if (strstr(cmd, "DISCONNECT") != NULL) {
 			(void)cpaac_teardown_wireless_session();
 		}
 		(void)!write(cfd, "OK\n", 3);
@@ -3187,10 +3192,11 @@ int cpaac_teardown_wireless_session(void)
 	}
 
 	__atomic_add_fetch(&g_ds_gen, 1u, __ATOMIC_ACQ_REL);
-	int ds_cfd = __atomic_exchange_n(&g_ds_cfd, -1, __ATOMIC_ACQ_REL);
-	if (ds_cfd >= 0) {
-		(void)shutdown(ds_cfd, SHUT_RDWR);
-	}
+	/* not cleared here: ds_thread clears it under the lock right before its close() */
+	pthread_mutex_lock(&g_ds_mu);
+	int ds_cfd = g_ds_cfd;
+	if (ds_cfd >= 0) (void)shutdown(ds_cfd, SHUT_RDWR);
+	pthread_mutex_unlock(&g_ds_mu);
 
 	unsigned int wlan0_idx = if_nametoindex("wlan0");
 	int shut_count = 0;

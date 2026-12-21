@@ -55,9 +55,13 @@ The proprietary unit files and the AP PSK are never committed or redistributed.
      phone gets over Bluetooth - you only need it to join the hotspot from another device. A
      release built with `scripts/make-release.sh --with-psk` (named `-PRIVATE`) embeds the build's
      passphrase instead; never share that one.
-5. **Switch modes later (offline):** run `./install.sh --carplay|--aa|--both /Volumes/<STICK>` or
-   create an empty `mode-carplay`, `mode-aa`, or `mode-both` file at the root of the stick and
-   insert it in the car (updates `/rw_data/om/iap2/mode.conf` and reboots).
+5. **Switch modes later (offline):** create an empty `mode-carplay`, `mode-aa`, or `mode-both` file
+   at the root of the stick and insert it in the car: that alone updates
+   `/rw_data/om/iap2/mode.conf` and reboots. `./install.sh --carplay|--aa|--both /Volumes/<STICK>`
+   also sets the mode, but it re-arms a full deploy of the bundle with it. Without a mode file the
+   saved mode stays (none saved = CarPlay). A stick can also carry `iap2_mode.conf` with one line
+   `mode=carplay|aa|both`: it overrides the saved mode whenever the bridge starts with that stick
+   mounted (a boot sees it only if the stick is already mounted by then).
 6. Verify: `INSTALL.log` ends with `OK: supported`; `collected/` and
    `/rw_data/om/iap2-bridge-boot.log` show the milestones (wireless mode, shim, patched vbtd, AP,
    `iap2bt`).
