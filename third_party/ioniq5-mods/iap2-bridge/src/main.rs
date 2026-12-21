@@ -1944,7 +1944,10 @@ async fn run(c: conf::Conf) {
                 // Both mode: the first bytes of a link of unknown protocol decide it
                 if let Some((pch, _)) = pending_uipc_ch {
                     if rec.layer_specific == pch {
-                        pending_hold(&mut pending_buf, &rec.data);
+                        let dropped = pending_hold(&mut pending_buf, &rec.data);
+                        if let Some(dropped) = dropped {
+                            log!("Both mode: channel {pch} unclassified bytes reached {PENDING_BUF_MAX} B - keeping the first {PENDING_BUF_MAX}, dropping {dropped} B and any further bytes until it is decided");
+                        }
                         let proto = aa::classify_bytes(&pending_buf);
                         log!("Both mode: first bytes on channel {pch} ({} B) -> {proto:?}", pending_buf.len());
                         let Some(p) = proto else {
@@ -2762,9 +2765,13 @@ const PENDING_BUF_MAX: usize = 4096;
 
 /// Keep a pending channel's first bytes: append up to PENDING_BUF_MAX, then stop (the start of the
 /// stream is what classifies it and what the session that takes the link needs first).
-fn pending_hold(buf: &mut Vec<u8>, data: &[u8]) {
+/// Some(bytes of this record dropped) when this record filled the buffer (the caller logs it once);
+/// None otherwise, also for records after that.
+fn pending_hold(buf: &mut Vec<u8>, data: &[u8]) -> Option<usize> {
     let room = PENDING_BUF_MAX.saturating_sub(buf.len());
-    buf.extend_from_slice(&data[..data.len().min(room)]);
+    let take = data.len().min(room);
+    buf.extend_from_slice(&data[..take]);
+    (room > 0 && buf.len() == PENDING_BUF_MAX).then_some(data.len() - take)
 }
 
 /// The phone MAC to keep after an AA session's first bytes turned out to be iAP2: none. The MAC that
@@ -3159,9 +3166,11 @@ mod tests {
     #[test]
     fn pending_hold_keeps_the_start() {
         let mut b = Vec::new();
-        pending_hold(&mut b, &[1u8; 4000]);
-        pending_hold(&mut b, &[2u8; 200]);
-        pending_hold(&mut b, &[3u8; 50]);
+        assert_eq!(pending_hold(&mut b, &[1u8; 4000]), None);
+        assert_eq!(pending_hold(&mut b, &[2u8; 200]), Some(104), "the record that hits the cap reports its dropped part");
+        assert_eq!(pending_hold(&mut b, &[3u8; 50]), None, "logged once: a full buffer reports nothing more");
+        let mut e = Vec::new();
+        assert_eq!(pending_hold(&mut e, &[1u8; PENDING_BUF_MAX]), Some(0), "an exact fill counts as hitting the cap");
         assert_eq!(b.len(), PENDING_BUF_MAX);
         assert_eq!(b[0], 1);
         assert_eq!(b[3999], 1);

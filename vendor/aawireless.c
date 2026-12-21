@@ -520,6 +520,8 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 		return -1;
 	}
 
+	/* the caller's errno, whatever the checks below (access(), getsockname() ...) set */
+	int saved_errno = errno;
 	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE) &&
 	    level == SOL_SOCKET && optname == SO_RCVBUF &&
 	    optval && optlen >= (socklen_t)sizeof(int) &&
@@ -527,7 +529,6 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 	    access(CPAAC_RUNDIR "/aa.stock_rcvbuf", F_OK) != 0) {
 		int req = *(const int *)optval;
 		if (req > 0 && req < 262144) {
-			int saved_errno = errno;
 			int family = 0;
 			/* only the AA :5288 sockets (listener and the phone's connection): CarPlay's
 			 * and everything else in AppProjection keep the buffers they ask for */
@@ -554,6 +555,7 @@ int setsockopt(int fd, int level, int optname, const void *optval, socklen_t opt
 		}
 	}
 
+	errno = saved_errno;   /* the real call below sees the caller's errno */
 	return fn(fd, level, optname, optval, optlen);
 }
 
@@ -576,10 +578,19 @@ static ino_t fd_ino(int fd)
 /* remember `val` for unbound `fd`; 0 = no room (the caller applies it now) */
 static int rcvbuf_defer(int fd, int val)
 {
+	int saved_errno = errno;
 	ino_t ino = fd_ino(fd);
-	if (!ino) return 0;
+	if (!ino) { errno = saved_errno; return 0; }
 	int ok = 0;
 	pthread_mutex_lock(&g_rcvbuf_mu);
+	/* first free the slots of closed sockets (fd gone, or the number now another socket - this fd
+	 * included), so stale entries never use up the table */
+	for (int i = 0; i < RCVBUF_SLOTS; i++) {
+		if (g_rcvbuf[i].ino && fd_ino(g_rcvbuf[i].fd) != g_rcvbuf[i].ino) {
+			g_rcvbuf[i].ino = 0;
+			__atomic_sub_fetch(&g_rcvbuf_n, 1, __ATOMIC_ACQ_REL);
+		}
+	}
 	int free_i = -1;
 	for (int i = 0; i < RCVBUF_SLOTS; i++) {
 		if (g_rcvbuf[i].ino == ino && g_rcvbuf[i].fd == fd) { g_rcvbuf[i].val = val; ok = 1; break; }
@@ -590,14 +601,8 @@ static int rcvbuf_defer(int fd, int val)
 		__atomic_add_fetch(&g_rcvbuf_n, 1, __ATOMIC_ACQ_REL);
 		ok = 1;
 	}
-	/* slots of closed sockets (fd gone or now another socket) are freed on the way */
-	for (int i = 0; i < RCVBUF_SLOTS; i++) {
-		if (g_rcvbuf[i].ino && g_rcvbuf[i].fd != fd && fd_ino(g_rcvbuf[i].fd) != g_rcvbuf[i].ino) {
-			g_rcvbuf[i].ino = 0;
-			__atomic_sub_fetch(&g_rcvbuf_n, 1, __ATOMIC_ACQ_REL);
-		}
-	}
 	pthread_mutex_unlock(&g_rcvbuf_mu);
+	errno = saved_errno;
 	return ok;
 }
 
@@ -605,6 +610,7 @@ static int rcvbuf_defer(int fd, int val)
 static int rcvbuf_take(int fd)
 {
 	if (__atomic_load_n(&g_rcvbuf_n, __ATOMIC_ACQUIRE) == 0) return -1;
+	int saved_errno = errno;
 	ino_t ino = fd_ino(fd);
 	int val = -1;
 	pthread_mutex_lock(&g_rcvbuf_mu);
@@ -616,6 +622,7 @@ static int rcvbuf_take(int fd)
 		}
 	}
 	pthread_mutex_unlock(&g_rcvbuf_mu);
+	errno = saved_errno;
 	return val;
 }
 
@@ -653,7 +660,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len)
 		return -1;
 	}
 	int r = fn(fd, addr, len);
-	rcvbuf_settle(fd);   /* a failed bind leaves it unbound: the request is applied as asked */
+	if (r == 0) rcvbuf_settle(fd);   /* a failed bind keeps the request for a retry bind / connect */
 	return r;
 }
 

@@ -1274,7 +1274,7 @@ pidof(){ return 1; }; chsmack(){ :; }
 : > "$LOG"; echo stale > "$R/aa.env"; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745; rc=$?
 [ "$rc" != 0 ] && [ ! -e "$R/aa.env" ] && ok "aa_env_put in carplay mode: no aa.env (a stale one is removed)" || bad "carplay aa.env rc=$rc"
 wireless_mode(){ echo both; }; echo 0 > "$OM/iap2/ap_uid"
-( umask 022; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745 ); [ "$(stat -c %a/%u "$R/aa.env" 2>/dev/null)" = 600/0 ] && command grep -qx 'freq=5745' "$R/aa.env" && [ ! -e "$R/aa.env.tmp" ] && ok "aa_env_put, AppProjection uid 0: aa.env 600 root, no .tmp left" || bad "aa.env $(stat -c %a/%u "$R/aa.env" 2>/dev/null)"
+( umask 022; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745 ); [ "$(stat -c %a/%u "$R/aa.env" 2>/dev/null)" = 600/0 ] && command grep -qx 'freq=5745' "$R/aa.env" && [ -z "$(ls -d "$R"/.aaenv.* "$R/aa.env.tmp" 2>/dev/null)" ] && ok "aa_env_put, AppProjection uid 0: aa.env 600 root, no temporary left" || bad "aa.env $(stat -c %a/%u "$R/aa.env" 2>/dev/null)"
 echo 1234 > "$OM/iap2/ap_uid"; aa_env_put T-CarPlay not-a-real-key 02:00:00:00:00:01 5745
 [ "$(stat -c %a/%u "$R/aa.env")" = 600/1234 ] && ok "aa_env_put, non-root AppProjection uid 1234: chown 1234, still 600 (never 644)" || bad "aa.env non-root $(stat -c %a/%u "$R/aa.env")"
 # the live process wins over the cached uid (and updates the cache)
@@ -1323,7 +1323,25 @@ AA_ENV_WAIT=2; : > "$LOG"; aa_env_defer T-CarPlay y-pass-55555 02:00:00:00:00:01
 AA_ENV_WAIT=1; aa_env_defer T-CarPlay z-pass-66666 02:00:00:00:00:01 5745; echo 99999 > "$R/aaenv.pid"; sleep 3
 [ "$(cat "$R/aaenv.pid" 2>/dev/null)" = 99999 ] && ok "aa_env_defer: a waiter removes the pid file only while it names itself" || bad "waiter removed another pid file"
 rm -f "$R/aaenv.pid"
-command grep -q 'rm -f "\$R/aa.env.tmp"$' "$TPL" && ok "aa_env_put removes a leftover aa.env.tmp before writing" || bad "no aa.env.tmp cleanup before write"
+# the temporary copy cannot be pre-planted in the world-writable run dir (symlink or foreign file)
+mkdir -p "$W/victimdir"; echo keep > "$W/victim"; : > "$W/uid_known"
+ln -sf "$W/victim" "$R/aa.env.tmp"; ln -sf "$W/victim" "$R/aa.env"; ln -sfn "$W/victimdir" "$R/.aaenv.AAAAAA"
+aa_env_put T-CarPlay plant-pass-77 02:00:00:00:00:01 5745; rc=$?
+[ "$rc" = 0 ] && [ "$(cat "$W/victim")" = keep ] && [ -d "$W/victimdir" ] && [ ! -L "$R/aa.env" ] && [ -f "$R/aa.env" ] && [ "$(stat -c %a "$R/aa.env")" = 600 ] && command grep -qx 'psk=plant-pass-77' "$R/aa.env" \
+  && ok "aa_env_put: planted symlinks (aa.env.tmp, aa.env, .aaenv.*) are never written through; aa.env ends a 600 regular file" || bad "plant: rc=$rc victim=$(cat "$W/victim") $(ls -la "$R" | tr '\n' ' ')"
+[ ! -e "$R/aa.env.tmp" ] && [ ! -L "$R/aa.env.tmp" ] && [ -z "$(ls -d "$R"/.aaenv.* 2>/dev/null)" ] && ok "aa_env_put: no temporary files or directories left in the run dir" || bad "leftovers: $(ls -a "$R" | tr '\n' ' ')"
+rm -f "$R/aa.env"; echo foreign > "$R/aa.env.tmp"; chown 4321 "$R/aa.env.tmp"
+aa_env_put T-CarPlay plant-pass-88 02:00:00:00:00:01 5745; [ "$(stat -c %u "$R/aa.env")" = 0 ] && command grep -qx 'psk=plant-pass-88' "$R/aa.env" && ok "aa_env_put: a foreign aa.env.tmp is not reused" || bad "foreign tmp: $(stat -c %u "$R/aa.env")"
+rm -f "$W/uid_known" "$R/aa.env"
+# an untracked waiter (its pid file replaced, or removed by ap_down / off) stops on its own
+AA_ENV_WAIT=30; aa_env_defer T-CarPlay orphan-pass-99 02:00:00:00:00:01 5745; p5=$(cat "$R/aaenv.pid"); echo 99999 > "$R/aaenv.pid"
+sleep 1.5; : > "$W/ap_up"; : > "$W/uid_known"; sleep 2   # (from its 2nd second on it checks first)
+! alivep "$p5" && [ ! -e "$R/aa.env" ] && ok "aa_env_defer: a waiter whose pid file names another exits without writing" || bad "orphan (replaced): alive=$(alivep "$p5" && echo y) env=$([ -e "$R/aa.env" ] && echo y)"
+rm -f "$W/ap_up" "$W/uid_known" "$R/aaenv.pid"
+aa_env_defer T-CarPlay orphan-pass-98 02:00:00:00:00:01 5745; p6=$(cat "$R/aaenv.pid"); rm -f "$R/aaenv.pid"; sleep 3
+! alivep "$p6" && ok "aa_env_defer: a waiter whose pid file was removed exits" || bad "orphan (removed): still alive"
+# inside the waiter, aa_env_defer / aa_env_put never stop the waiter itself
+command grep -q '\[ -n "\${_AAENV_SELF:-}" \] || { stop_pidfiles aaenv; rm -f "\$R/aaenv.pid"; }' "$TPL" && [ "$(command grep -c '_AAENV_SELF:-' "$TPL")" -ge 2 ] && ok "aa_env_defer and aa_env_put skip stopping the waiter from inside it" || bad "_AAENV_SELF guard missing"
 eval "$(extract aa_env_uid)"
 # the run dir is sticky everywhere it is (re)created
 [ "$(command grep -c 'chmod 1777 "\$R"' "$TPL")" -ge 5 ] && ! command grep -q 'chmod 777 "\$R"' "$TPL" && ok "/run/iap2bt is made 1777 (sticky) in every place, never 777" || bad "run dir modes: $(command grep -n 'chmod [0-9]* "\$R"' "$TPL")"

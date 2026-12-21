@@ -41,8 +41,9 @@ The proprietary unit files and the AP PSK are never committed or redistributed.
    The payload runs `scripts/preflight.sh` first: root, the stock `vbtd-51` and
    `libCarPlayAppFramework.so` hashes (`260128`, `260820` or `260319`), and the Broadcom Wi-Fi radio. If
    anything differs it writes `INSTALL.log` on the stick and **changes nothing**.
-3. Supported unit: the deploy installs `/rw_data/om/iap2/*`, the boot unit and `autostart` (and
-   `/rw_data/om/iap2/mode.conf` from the stick's mode file, if it has one), then reboots. Leave the stick in through that reboot until the
+3. Supported unit: the deploy installs `/rw_data/om/iap2/*`, the boot unit and `autostart`, and
+   `/rw_data/om/iap2/mode.conf` from the stick's `mode-*` marker (`install.sh` always sets one), then
+   reboots. Leave the stick in through that reboot until the
    phone first connects: the hotspot passphrase comes from `iap2_ap.txt` on the stick (the deploy
    also stores an owner-only copy in `/rw_data/om/iap2/iap2_ap.txt`, and the unit remembers the
    configuration that went on air).

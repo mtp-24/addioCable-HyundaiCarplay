@@ -882,7 +882,7 @@ aa_env_uid(){
   echo "$_au"
 }
 aa_env_put(){   # aa_env_put <ssid> <psk> <bssid> <freq>; rc 2 = deferred (AppProjection uid unknown)
-  if [ "$(wireless_mode)" = carplay ]; then rm -f "$R/aa.env" "$R/aa.env.tmp"; return 1; fi
+  if [ "$(wireless_mode)" = carplay ]; then rm -rf "$R/aa.env" "$R/aa.env.tmp" "$R"/.aaenv.*; return 1; fi
   mkdir -p "$R" 2>/dev/null
   # a direct write supersedes a pending waiter (not when the waiter itself writes)
   [ -n "${_AAENV_SELF:-}" ] || { stop_pidfiles aaenv; rm -f "$R/aaenv.pid"; }
@@ -890,23 +890,32 @@ aa_env_put(){   # aa_env_put <ssid> <psk> <bssid> <freq>; rc 2 = deferred (AppPr
   if [ -z "$_aeu" ]; then
     aa_env_defer "$@"; return 2
   fi
-  rm -f "$R/aa.env.tmp"
-  if ( umask 077; printf 'ssid=%s\npsk=%s\nbssid=%s\nip=10.42.0.1\nport=5288\nfreq=%s\n' "$1" "$2" "$3" "$4" > "$R/aa.env.tmp" ) &&
-     chown "$_aeu" "$R/aa.env.tmp" 2>/dev/null && chmod 600 "$R/aa.env.tmp"; then
-    chsmack -a '*' "$R/aa.env.tmp" 2>/dev/null
-    mv -f "$R/aa.env.tmp" "$R/aa.env" 2>/dev/null && { _aem="600, uid $_aeu"; return 0; }
+  # written in a fresh root-only directory (mktemp -d: mode 700, unpredictable name, so nothing in
+  # the world-writable $R can be pre-planted in its place - symlink or foreign file), then renamed
+  # over aa.env (rename replaces whatever is there, it never follows a link)
+  rm -rf "$R/aa.env.tmp" "$R"/.aaenv.* 2>/dev/null   # an older layout / an interrupted write
+  _aed=$(mktemp -d "$R/.aaenv.XXXXXX" 2>/dev/null) && [ -d "$_aed" ] && [ ! -L "$_aed" ] || return 1
+  if ( umask 077; printf 'ssid=%s\npsk=%s\nbssid=%s\nip=10.42.0.1\nport=5288\nfreq=%s\n' "$1" "$2" "$3" "$4" > "$_aed/aa.env" ) &&
+     chown "$_aeu" "$_aed/aa.env" 2>/dev/null && chmod 600 "$_aed/aa.env"; then
+    chsmack -a '*' "$_aed/aa.env" 2>/dev/null
+    if mv -f "$_aed/aa.env" "$R/aa.env" 2>/dev/null; then
+      rm -rf "$_aed"; _aem="600, uid $_aeu"; return 0
+    fi
   fi
-  rm -f "$R/aa.env.tmp"; return 1
+  rm -rf "$_aed"; return 1
 }
 # wait (in the background, up to AA_ENV_WAIT s) for AppProjection, then write aa.env; one waiter
 AA_ENV_WAIT=120
 aa_env_defer(){
-  stop_pidfiles aaenv; rm -f "$R/aaenv.pid"   # newer values win
+  # newer values win (never from inside the waiter: it would stop itself)
+  [ -n "${_AAENV_SELF:-}" ] || { stop_pidfiles aaenv; rm -f "$R/aaenv.pid"; }
   L "AA env: AppProjection uid not known yet - aa.env written once it runs"
   ( _AAENV_SELF=1; _me=""; read -r _me _ < /proc/self/stat 2>/dev/null
     _i=0; _done=""
     while [ "$_i" -lt "$AA_ENV_WAIT" ]; do
       sleep 1; _i=$((_i + 1))
+      # untracked (the pid file names another waiter, or was removed by ap_down / off): stop
+      [ "$_i" -lt 2 ] || [ -z "$_me" ] || [ "$(cat "$R/aaenv.pid" 2>/dev/null)" = "$_me" ] || exit 0
       pidof AppProjection > /dev/null 2>&1 || continue
       [ -n "$(aa_env_uid)" ] || continue
       aa_env_put "$@" && L "AA env staged after AppProjection started (${_i} s)"

@@ -178,6 +178,43 @@ int main(void)
 		gl = sizeof got; getsockopt(z2, SOL_SOCKET, SO_RCVBUF, &got, &gl);
 		CHECK(got == def && g_rcvbuf_n == 0, "  ...which does not get the closed socket's request");
 		close(z2);
+
+		/* 16 stale slots (sockets closed before bind) never block a new request */
+		int st[RCVBUF_SLOTS];
+		for (int i = 0; i < RCVBUF_SLOTS; i++) {
+			st[i] = socket(AF_INET, SOCK_STREAM, 0);
+			setsockopt(st[i], SOL_SOCKET, SO_RCVBUF, &ask, sizeof ask);
+		}
+		CHECK(g_rcvbuf_n == RCVBUF_SLOTS, "16 unbound sockets: table full");
+		for (int i = 0; i < RCVBUF_SLOTS; i++) close(st[i]);
+		int L = socket(AF_INET, SOCK_STREAM, 0);
+		gl = sizeof def; getsockopt(L, SOL_SOCKET, SO_RCVBUF, &def, &gl);
+		errno = 1234;
+		int rr = setsockopt(L, SOL_SOCKET, SO_RCVBUF, &ask, sizeof ask);
+		CHECK(rr == 0 && errno == 1234 && g_rcvbuf_n == 1, "after 16 stale slots: the next request is deferred (stale slots swept), errno unchanged");
+		setsockopt(L, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+		CHECK(bind(L, (struct sockaddr *)&a5, sizeof a5) == 0, "  ...bind :5288");
+		gl = sizeof got; getsockopt(L, SOL_SOCKET, SO_RCVBUF, &got, &gl);
+		CHECK(got == def && g_rcvbuf_n == 0, "  ...the :5288 listener keeps autotuning");
+		close(L);
+
+		/* a fallthrough to the real setsockopt leaves errno alone */
+		int b = socket(AF_INET, SOCK_STREAM, 0);
+		bind(b, (struct sockaddr *)&a9, sizeof a9);
+		errno = 4321;
+		CHECK(setsockopt(b, SOL_SOCKET, SO_RCVBUF, &ask, sizeof ask) == 0 && errno == 4321, "setsockopt on a bound non-AA socket: real call, errno unchanged");
+		close(b);
+
+		/* a failed bind keeps the held request for the retry */
+		int f = socket(AF_INET, SOCK_STREAM, 0);
+		setsockopt(f, SOL_SOCKET, SO_RCVBUF, &ask, sizeof ask);
+		int fr = bind(f, (struct sockaddr *)&a7, sizeof a7);   /* :7000 is still listening: EADDRINUSE */
+		int fe = errno;
+		CHECK(fr != 0 && fe == EADDRINUSE && g_rcvbuf_n == 1, "failed bind (EADDRINUSE): errno kept, request still held");
+		CHECK(bind(f, (struct sockaddr *)&a9, sizeof a9) == 0, "  ...retry bind :7099");
+		gl = sizeof got; getsockopt(f, SOL_SOCKET, SO_RCVBUF, &got, &gl);
+		CHECK(got >= ask && got != def && g_rcvbuf_n == 0, "  ...gets the SO_RCVBUF it asked for");
+		close(f);
 	}
 	g_aaw_hooks_active = 0;
 
